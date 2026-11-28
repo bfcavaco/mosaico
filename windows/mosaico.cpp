@@ -25,6 +25,7 @@
 #include <commdlg.h>
 #include <uxtheme.h>
 #include <vssym32.h>
+#include <winhttp.h>
 #ifdef _MSC_VER
 // compilar com: cl /O2 /EHsc /std:c++17 /utf-8 mosaico.cpp /link /SUBSYSTEM:WINDOWS
 #pragma comment(lib, "ws2_32.lib")
@@ -41,6 +42,7 @@
 #pragma comment(lib, "comdlg32.lib")
 #pragma comment(lib, "msimg32.lib")
 #pragma comment(lib, "uxtheme.lib")
+#pragma comment(lib, "winhttp.lib")
 #pragma comment(linker, "\"/manifestdependency:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
 #endif
 #include <algorithm>
@@ -57,14 +59,14 @@
 #include <vector>
 
 #define APP_NAME L"Mosaico"
-#define VERSION L"0.6.3"
+#define VERSION L"0.7.0"
 
 // ---------------------------------------------------------------- constantes
 static const UINT WM_APP_ACTION = WM_APP + 1;
 static const UINT WM_APP_TRAY = WM_APP + 2;
 static const UINT WM_APP_QUIT = WM_APP + 3, WM_APP_SETTINGS = WM_APP + 4;
-static const UINT_PTR TIMER_REAPPLY1 = 1, TIMER_REAPPLY2 = 2, TIMER_SAFETY = 3, TIMER_RECONCILE = 4, TIMER_HOVER = 5, TIMER_DESKFOCUS = 6, TIMER_LAUNCHER = 7, TIMER_REINDEX = 8, TIMER_DESKSTEP = 9, TIMER_KBHOOK = 10, TIMER_REVEAL = 11, TIMER_OSD = 12, TIMER_TRAYCLICK = 13, TIMER_DISPLAY = 14, TIMER_UPDATE = 15;
-static const UINT WM_APP_DISPLAY_SETTLED = WM_APP + 40;
+static const UINT_PTR TIMER_REAPPLY1 = 1, TIMER_REAPPLY2 = 2, TIMER_SAFETY = 3, TIMER_RECONCILE = 4, TIMER_HOVER = 5, TIMER_DESKFOCUS = 6, TIMER_LAUNCHER = 7, TIMER_REINDEX = 8, TIMER_DESKSTEP = 9, TIMER_KBHOOK = 10, TIMER_REVEAL = 11, TIMER_OSD = 12, TIMER_TRAYCLICK = 13, TIMER_DISPLAY = 14, TIMER_UPDATE = 15, TIMER_UPDCHECK = 16;
+static const UINT WM_APP_DISPLAY_SETTLED = WM_APP + 40, WM_APP_UPDCHECKED = WM_APP + 41;
 #ifndef DWMWA_WINDOW_CORNER_PREFERENCE_
 #define DWMWA_WINDOW_CORNER_PREFERENCE_ 33
 #endif
@@ -3304,42 +3306,105 @@ static std::string FileVersion(const std::wstring& path) {
     }
     fclose(f); return found;
 }
-static void CheckUpdates() {
+// O código-fonte publicado no repositório (só texto: quem compila é o próprio PC).
+static const wchar_t* UPD_HOST = L"raw.githubusercontent.com";
+static const wchar_t* UPD_PATH = L"/bfcavaco/mosaico/main/windows/mosaico.cpp";
+static std::wstring RepoCopyPath() {
+    wchar_t* la = nullptr; std::wstring d;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &la))) d = la;
+    CoTaskMemFree(la);
+    d += L"\\Mosaico"; CreateDirectoryW(d.c_str(), nullptr);
+    return d + L"\\mosaico-repositorio.cpp";
+}
+static bool HttpGet(const wchar_t* host, const wchar_t* path, std::string& out) {
+    bool ok = false; DWORD status = 0, sz = sizeof status;
+    HINTERNET ses = WinHttpOpen(L"Mosaico/" VERSION, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!ses) ses = WinHttpOpen(L"Mosaico/" VERSION, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!ses) return false;
+    WinHttpSetTimeouts(ses, 10000, 10000, 15000, 30000);
+    HINTERNET con = WinHttpConnect(ses, host, INTERNET_DEFAULT_HTTPS_PORT, 0);
+    HINTERNET req = con ? WinHttpOpenRequest(con, L"GET", path, nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, WINHTTP_FLAG_SECURE) : nullptr;
+    if (req && WinHttpSendRequest(req, L"Cache-Control: no-cache\r\n", (DWORD)-1L, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) && WinHttpReceiveResponse(req, nullptr)
+        && WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &status, &sz, WINHTTP_NO_HEADER_INDEX) && status == 200) {
+        ok = true; char buf[16384]; DWORD n = 0;
+        while (WinHttpReadData(req, buf, sizeof buf, &n) && n) { out.append(buf, n); if (out.size() > 8u << 20) { ok = false; break; } }
+    }
+    if (req) WinHttpCloseHandle(req);
+    if (con) WinHttpCloseHandle(con);
+    WinHttpCloseHandle(ses);
+    return ok && !out.empty();
+}
+// Corre numa thread à parte: descarrega o .cpp do repositório e avisa a janela principal.
+static DWORD WINAPI UpdFetchThread(LPVOID manual) {
+    std::string body; bool ok = HttpGet(UPD_HOST, UPD_PATH, body) && body.find("#define VERSION L\"") != std::string::npos;
+    if (ok) {
+        std::wstring dst = RepoCopyPath(), tmp = dst + L".tmp";
+        FILE* f = _wfsopen(tmp.c_str(), L"wb", _SH_DENYWR);
+        ok = f && fwrite(body.data(), 1, body.size(), f) == body.size(); if (f) fclose(f);
+        ok = ok && MoveFileExW(tmp.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING);
+    }
+    PostMessageW(gMsgWnd, WM_APP_UPDCHECKED, (WPARAM)(manual != nullptr), ok);
+    return 0;
+}
+static bool gUpdChecking = false; static std::string gUpdNotified;
+static void CheckUpdates(bool manual = true) {
+    if (gUpdating || gUpdChecking) return;
+    gUpdChecking = true;
+    HANDLE t = CreateThread(nullptr, 0, UpdFetchThread, manual ? (LPVOID)1 : nullptr, 0, nullptr);
+    if (t) CloseHandle(t); else PostMessageW(gMsgWnd, WM_APP_UPDCHECKED, manual, 0);
+}
+static void StartUpdate(const std::wstring& best, const std::string& bestVer, bool fromRepo);
+static void UpdatesChecked(bool manual, bool repoOk) {
+    gUpdChecking = false;
+    std::string cur8; { char c[32]; WideCharToMultiByte(CP_UTF8, 0, VERSION, -1, c, sizeof c, nullptr, nullptr); cur8 = c; }
+    std::wstring best; std::string bestVer; bool fromRepo = false;
+    if (repoOk) { std::wstring r = RepoCopyPath(); std::string v = FileVersion(r); if (!v.empty()) { best = r; bestVer = v; fromRepo = true; } }
+    Log(L"atualizações: repositório %s (%S)", repoOk ? L"ok" : L"sem ligação", bestVer.c_str());
+    // alternativa: um mosaico*.cpp posto à mão nas Transferências
     wchar_t* dl = nullptr; std::wstring dir;
     if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Downloads, 0, nullptr, &dl))) dir = dl;
     CoTaskMemFree(dl);
-    std::wstring best; std::string bestVer; FILETIME bestT{};
     WIN32_FIND_DATAW fd; HANDLE fh = FindFirstFileW((dir + L"\\mosaico*.cpp").c_str(), &fd);
     if (fh != INVALID_HANDLE_VALUE) {
         do {
             std::wstring pth = dir + L"\\" + fd.cFileName;
-            if (!best.empty() && CompareFileTime(&fd.ftLastWriteTime, &bestT) <= 0) continue;
             std::string v = FileVersion(pth); if (v.empty()) continue;
-            best = pth; bestVer = v; bestT = fd.ftLastWriteTime;
+            if (best.empty() || ParseVer(bestVer) < ParseVer(v)) { best = pth; bestVer = v; fromRepo = false; }
         } while (FindNextFileW(fh, &fd));
         FindClose(fh);
     }
-    char cur8[32]; WideCharToMultiByte(CP_UTF8, 0, VERSION, -1, cur8, sizeof cur8, nullptr, nullptr);
-    Log(L"atualizações: em Transferências %s", best.empty() ? L"nada" : best.c_str());
     if (best.empty() || !(ParseVer(cur8) < ParseVer(bestVer))) {
-        MessageBoxW(nullptr, (L"Já tens a versão mais recente (" + std::wstring(VERSION) + L").").c_str(), L"Mosaico", MB_ICONINFORMATION | MB_SETFOREGROUND);
+        if (manual)
+            MessageBoxW(nullptr, (L"Já tens a versão mais recente (" + std::wstring(VERSION) + L")." +
+                        (repoOk ? L"" : L"\n\nNão consegui ligar ao repositório; só vi as Transferências.")).c_str(),
+                        L"Mosaico", MB_ICONINFORMATION | MB_SETFOREGROUND | MB_TOPMOST);
         return;
     }
+    if (!manual) { // verificação automática: avisa uma vez por versão; clicar no aviso atualiza
+        if (gUpdNotified == bestVer) return;
+        gUpdNotified = bestVer; std::wstring nv(bestVer.begin(), bestVer.end());
+        TrayBalloon(L"Mosaico: versão nova", (L"Há a versão " + nv + L" (tens a " + VERSION + L"). Clica aqui para atualizar.").c_str(), NIIF_INFO);
+        return;
+    }
+    StartUpdate(best, bestVer, fromRepo);
+}
+static void StartUpdate(const std::wstring& best, const std::string& bestVer, bool fromRepo) {
+    Log(L"atualizações: nova %S em %s", bestVer.c_str(), best.c_str());
     wchar_t exe[MAX_PATH]; GetModuleFileNameW(nullptr, exe, MAX_PATH);
     std::wstring ps1 = exe; ps1 = ps1.substr(0, ps1.find_last_of(L"\\/") + 1) + L"atualizar.ps1";
     std::wstring nv(bestVer.begin(), bestVer.end());
     if (GetFileAttributesW(ps1.c_str()) == INVALID_FILE_ATTRIBUTES) {
-        MessageBoxW(nullptr, (L"Há uma versão nova (" + nv + L") em Transferências, mas não encontrei o atualizar.ps1 em\n" + ps1).c_str(), L"Mosaico", MB_ICONWARNING | MB_SETFOREGROUND);
+        MessageBoxW(nullptr, (L"Há uma versão nova (" + nv + (fromRepo ? L") no repositório" : L") em Transferências") + L", mas não encontrei o atualizar.ps1 em\n" + ps1).c_str(), L"Mosaico", MB_ICONWARNING | MB_SETFOREGROUND | MB_TOPMOST);
         return;
     }
-    if (MessageBoxW(nullptr, (L"Há uma versão nova do Mosaico: " + nv + L" (tens a " + VERSION + L").\n\nAtualizar agora? O Mosaico fecha, compila e volta a abrir sozinho.").c_str(),
-                    L"Mosaico", MB_YESNO | MB_ICONQUESTION | MB_SETFOREGROUND) != IDYES) return;
+    if (MessageBoxW(nullptr, (L"Há uma versão nova do Mosaico: " + nv + L" (tens a " + VERSION + L"), " + (fromRepo ? L"no repositório" : L"nas Transferências") + L".\n\nAtualizar agora? O Mosaico fecha, compila e volta a abrir sozinho.").c_str(),
+                    L"Mosaico", MB_YESNO | MB_ICONQUESTION | MB_SETFOREGROUND | MB_TOPMOST) != IDYES) return;
     std::wstring args = L"-NoProfile -ExecutionPolicy Bypass -File \"" + ps1 + L"\" -Fonte \"" + best + L"\"";
     Log(L"atualizações: a correr %s %s", ps1.c_str(), args.c_str());
     SHELLEXECUTEINFOW se{}; se.cbSize = sizeof se; se.fMask = SEE_MASK_NOCLOSEPROCESS; se.lpVerb = L"open";
     se.lpFile = L"powershell.exe"; se.lpParameters = args.c_str(); se.nShow = SW_SHOWMINNOACTIVE;
     if (!ShellExecuteExW(&se)) {
-        MessageBoxW(nullptr, L"Não consegui arrancar o atualizar.ps1.", L"Mosaico", MB_ICONWARNING | MB_SETFOREGROUND); return;
+        MessageBoxW(nullptr, L"Não consegui arrancar o atualizar.ps1.", L"Mosaico", MB_ICONWARNING | MB_SETFOREGROUND | MB_TOPMOST); return;
     }
     gUpdProc = se.hProcess; gUpdVer = nv; gUpdating = true; gUpdPulse = 0; UpdateTray();
     TrayBalloon(L"Mosaico", (L"A compilar a versão " + nv + L"... O Mosaico reinicia sozinho quando acabar.").c_str(), NIIF_INFO);
@@ -3365,7 +3430,7 @@ static void TrayMenu() {
     DestroyMenu(m);
     switch (c) {
     case 10: OpenSettings(); break;
-    case 11: CheckUpdates(); break;
+    case 11: CheckUpdates(true); break;
     case 1: SetPaused(!gPaused); break;
     case 2: Relayout(); break;
     case 3: ShellExecuteW(nullptr, L"open", L"notepad.exe", gIni.c_str(), nullptr, SW_SHOWNORMAL); break;
@@ -3417,6 +3482,7 @@ static LRESULT CALLBACK MsgProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         if (LOWORD(lp) == WM_LBUTTONUP) SetTimer(h, TIMER_TRAYCLICK, GetDoubleClickTime(), nullptr);
         else if (LOWORD(lp) == WM_LBUTTONDBLCLK) { KillTimer(h, TIMER_TRAYCLICK); OpenSettings(); }
         else if (LOWORD(lp) == WM_RBUTTONUP || LOWORD(lp) == WM_CONTEXTMENU) TrayMenu();
+        else if (LOWORD(lp) == NIN_BALLOONUSERCLICK && !gUpdNotified.empty() && !gUpdating) CheckUpdates(true); // clicou no aviso de versão nova
         return 0;
     case WM_TIMER:
         if (wp == TIMER_REAPPLY1 || wp == TIMER_REAPPLY2) { KillTimer(h, wp); if (!gDragging) LayoutAll(true); }
@@ -3432,11 +3498,13 @@ static LRESULT CALLBACK MsgProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         else if (wp == TIMER_DISPLAY) { KillTimer(h, wp); PostMessageW(h, WM_APP_DISPLAY_SETTLED, 0, 0); }
         else if (wp == TIMER_TRAYCLICK) { KillTimer(h, wp); TrayMenu(); }
         else if (wp == TIMER_UPDATE) UpdateTick();
+        else if (wp == TIMER_UPDCHECK) { SetTimer(h, TIMER_UPDCHECK, 6 * 3600 * 1000, nullptr); CheckUpdates(false); } // 1 min após arrancar, depois de 6 em 6 h
         else if (wp == TIMER_REVEAL) { KillTimer(h, wp); CheckRevealed(); }
         return 0;
     case WM_DISPLAYCHANGE: case WM_DPICHANGED:
         // no RDP os monitores desaparecem e voltam num segundo: espera que assentem antes de mexer nas janelas
         SetTimer(h, TIMER_DISPLAY, 1500, nullptr); return 0;
+    case WM_APP_UPDCHECKED: UpdatesChecked(wp != 0, lp != 0); return 0;
     case WM_APP_DISPLAY_SETTLED:
         RehookKeyboard(true);
         RefreshMonitors(); LayoutAll(false); gBCur = RECT{}; BorderSetTarget(Focused()); return 0;
@@ -3472,7 +3540,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmd, int) {
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
         HWND o = FindWindowW(L"MosaicoMsg", nullptr);
         if (o && args.find(L"--configuracoes") != std::wstring::npos) { AllowSetForegroundWindow(ASFW_ANY); PostMessageW(o, WM_APP_SETTINGS, 0, 0); return 0; }
-        MessageBoxW(nullptr, L"O Mosaico já está a correr (ícone na bandeja).", APP_NAME, MB_ICONINFORMATION);
+        MessageBoxW(nullptr, L"O Mosaico já está a correr (ícone na bandeja).", APP_NAME, MB_ICONINFORMATION | MB_SETFOREGROUND | MB_TOPMOST);
         return 0;
     }
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -3519,6 +3587,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmd, int) {
     if (args.find(L"--configuracoes") != std::wstring::npos) OpenSettings();
     SetTimer(gMsgWnd, TIMER_HOVER, 40, nullptr);
     SetTimer(gMsgWnd, TIMER_KBHOOK, 30 * 1000, nullptr);
+    SetTimer(gMsgWnd, TIMER_UPDCHECK, 60 * 1000, nullptr);
 
     // Ciclo principal. Os eventos de janelas (WinEvents) e o hook de teclado chegam como mensagens
     // "enviadas", que são tratadas dentro da espera sem a fazer regressar; por isso espera-se com
