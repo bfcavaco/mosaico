@@ -399,6 +399,7 @@ func alert(_ title: String, _ text: String, _ buttons: [String] = ["OK"]) -> Int
     NSApp.activate(ignoringOtherApps: true)
     let a = NSAlert(); a.messageText = title; a.informativeText = text
     buttons.forEach { a.addButton(withTitle: $0) }
+    a.window.level = .floating            // fica por cima de todas as janelas
     return a.runModal().rawValue - NSApplication.ModalResponse.alertFirstButtonReturn.rawValue
 }
 func checkForUpdates(manual: Bool) {
