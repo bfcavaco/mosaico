@@ -13,3 +13,8 @@ Descarrega a versão mais recente em **Releases**:
 - **Windows:** `Mosaico-windows.zip` → ver o LEIA-ME incluído.
 
 As atualizações seguintes aparecem sozinhas na app ("Procurar atualizações…").
+
+## Código-fonte
+- `macos/` — Swift (AppKit + SwiftUI). Compilar: `cd macos && ./build.sh && ./install.sh` (precisa das Command Line Tools do Xcode).
+- `windows/` — C++ (Win32). Compilar com `compilar.cmd` (ver `LEIA-ME.txt`).
+- Licença: MIT.

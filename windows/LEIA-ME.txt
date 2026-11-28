@@ -1,0 +1,25 @@
+Mosaico - janelas em mosaico ao estilo Hyprland, para Windows 11
+
+Instalar
+1. Extrai o zip para uma pasta tua, por exemplo C:\Users\<o teu utilizador>\Mosaico
+2. Abre o mosaico.exe. Aparece um ícone com 4 quadrados na bandeja (ao pé do relógio).
+3. Duplo clique no ícone abre as Configurações (atalhos, animações, cores da borda).
+   Para arrancar com o Windows: Configurações > Geral > Iniciar com o Windows.
+
+O programa não está assinado: o Windows pode mostrar um aviso do SmartScreen
+("O Windows protegeu o seu PC"). Carrega em "Mais informações" > "Executar mesmo assim".
+
+Atalhos principais (mudam-se nas Configurações > Atalhos)
+  Win + setas ................ mudar o foco entre janelas
+  Win + Shift + setas ........ trocar janelas de lugar
+  Win + W / Win + Q .......... fechar janela / fechar aplicação
+  Win + T / Win + F .......... flutuar / ecrã inteiro
+  Win + Enter ................ terminal
+  Ctrl + Espaço .............. lançador de aplicações
+  Ctrl + Alt + setas ......... ambiente de trabalho anterior / seguinte
+  Ctrl + Alt + D ............. novo ambiente de trabalho
+  Win + 1..9 ................. ir para o ambiente 1..9
+  Ctrl + Alt + Shift + setas . mover a janela para o ambiente ao lado
+  Win + Shift + Espaço ....... pausar / retomar o Mosaico
+
+Sair: botão direito no ícone > Sair.
