@@ -61,7 +61,7 @@
 #include <vector>
 
 #define APP_NAME L"Mosaico"
-#define VERSION L"0.8.4"
+#define VERSION L"0.8.5"
 
 // ---------------------------------------------------------------- constantes
 static const UINT WM_APP_ACTION = WM_APP + 1;
@@ -3822,6 +3822,24 @@ static void HoverTick() {
         if (under != fg || p.x != gWarpPt.x || p.y != gWarpPt.y) gHoverIgnore = nullptr; // saiu de lá a sério
     }
     if (under == fg) { gHoverCand = nullptr; gHoverMoved = false; return; } // já tem o foco: esquece movimentos antigos
+    // Rato num monitor sem janelas (só o ambiente de trabalho): o foco passa para o ambiente de trabalho desse
+    // monitor, para o teclado deixar de ir para a janela do monitor de onde o rato veio
+    {
+        std::wstring uc = under ? ClassOf(under) : L"";
+        HWND shell = GetShellWindow();
+        bool desk = !under || under == shell || uc == L"Progman" || uc == L"WorkerW";
+        if (desk) {
+            Mon* mm = MonOfPoint(p); Mon* fm = fg ? MonOfWindow(fg) : nullptr;
+            bool fgIsDesk = fg && (fg == shell || ClassOf(fg) == L"Progman" || ClassOf(fg) == L"WorkerW");
+            if (!shell || fgIsDesk || !mm || (fm == mm && fg && Eligible(fg))) { gHoverCand = nullptr; return; }
+            if (gHoverCand != shell) { gHoverCand = shell; gHoverSince = Now(); return; }
+            if (!gHoverMoved || Now() - gHoverSince < 0.08) return;
+            gHoverMoved = false; gHoverCand = nullptr;
+            Log(L"foco segue o rato: ambiente de trabalho do monitor %s", mm->name.c_str());
+            FocusWindow(shell, false);
+            return;
+        }
+    }
     if (!under || IsOwn(under) || !Eligible(under) || Cloaked(under)) { gHoverCand = nullptr; return; }
     if (!IsWindowEnabled(under)) { gHoverCand = nullptr; return; } // tem um diálogo a pedir atenção: o foco fica no diálogo
     if (fg && !Eligible(fg)) { gHoverCand = nullptr; return; }
