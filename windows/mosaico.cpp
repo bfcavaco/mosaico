@@ -61,13 +61,13 @@
 #include <vector>
 
 #define APP_NAME L"Mosaico"
-#define VERSION L"0.8.5"
+#define VERSION L"0.8.6"
 
 // ---------------------------------------------------------------- constantes
 static const UINT WM_APP_ACTION = WM_APP + 1;
 static const UINT WM_APP_TRAY = WM_APP + 2;
 static const UINT WM_APP_QUIT = WM_APP + 3, WM_APP_SETTINGS = WM_APP + 4;
-static const UINT_PTR TIMER_REAPPLY1 = 1, TIMER_REAPPLY2 = 2, TIMER_SAFETY = 3, TIMER_RECONCILE = 4, TIMER_HOVER = 5, TIMER_DESKFOCUS = 6, TIMER_LAUNCHER = 7, TIMER_REINDEX = 8, TIMER_DESKSTEP = 9, TIMER_KBHOOK = 10, TIMER_REVEAL = 11, TIMER_OSD = 12, TIMER_TRAYCLICK = 13, TIMER_DISPLAY = 14, TIMER_UPDATE = 15, TIMER_UPDCHECK = 16, TIMER_FIT = 17, TIMER_CLOSEWATCH = 18, TIMER_FGRETRY = 19;
+static const UINT_PTR TIMER_REAPPLY1 = 1, TIMER_REAPPLY2 = 2, TIMER_SAFETY = 3, TIMER_RECONCILE = 4, TIMER_HOVER = 5, TIMER_DESKFOCUS = 6, TIMER_LAUNCHER = 7, TIMER_REINDEX = 8, TIMER_DESKSTEP = 9, TIMER_KBHOOK = 10, TIMER_REVEAL = 11, TIMER_OSD = 12, TIMER_TRAYCLICK = 13, TIMER_DISPLAY = 14, TIMER_UPDATE = 15, TIMER_UPDCHECK = 16, TIMER_FIT = 17, TIMER_CLOSEWATCH = 18, TIMER_FGRETRY = 19, TIMER_ICONWARM = 20;
 static const UINT WM_APP_DISPLAY_SETTLED = WM_APP + 40, WM_APP_UPDCHECKED = WM_APP + 41;
 #ifndef DWMWA_WINDOW_CORNER_PREFERENCE_
 #define DWMWA_WINDOW_CORNER_PREFERENCE_ 33
@@ -1074,9 +1074,12 @@ static void FocusWindow(HWND h, bool warp = true) {
 // Edge ou o Claude ficam com o cursor a piscar mas sem receber o teclado. Passado o deslizar do
 // ambiente, o Mosaico volta a ativá-la como deve ser (passando pelo ambiente de trabalho se ela já
 // estiver à frente, para a ativação ser completa).
+static HWND gDeskFollow = nullptr; // janela levada para outro ambiente (Ctrl+Win+Shift+setas): recebe o foco no fim do deslize
 static void FocusAfterDeskSwitch() {
     HWND fg = GetForegroundWindow(); fg = fg ? GetAncestor(fg, GA_ROOT) : nullptr;
-    HWND target = (fg && Eligible(fg) && OnVisibleDesk(fg)) ? fg : nullptr;
+    HWND follow = gDeskFollow; gDeskFollow = nullptr;
+    HWND target = (follow && IsWindow(follow) && Eligible(follow) && OnVisibleDesk(follow)) ? follow
+                : (fg && Eligible(fg) && OnVisibleDesk(fg)) ? fg : nullptr;
     if (!target) for (HWND h : gMru) if (IsWindow(h) && Eligible(h) && OnVisibleDesk(h)) { target = h; break; }
     if (!target) { Log(L"ambiente novo: sem janela para focar"); return; }
     GUITHREADINFO gi{ sizeof gi }; GetGUIThreadInfo(GetWindowThreadProcessId(target, nullptr), &gi);
@@ -1363,7 +1366,7 @@ static void UpdateTick() { // enquanto o atualizar.ps1 corre; se terminar e nós
     { // ícone a rodar (1 volta por 2 s, como no Mac): o ângulo vem do relógio, não do número de passos,
       // para a rotação ser regular mesmo quando o temporizador do Windows atrasa (a compilação ocupa o PC)
         static double t0 = 0; if (gUpdPulse == 1) t0 = Now();
-        gSpinAngle = (float)(-fmod((Now() - t0) * 180.0, 360.0)); HICON old = gIconSpin;
+        gSpinAngle = (float)fmod((Now() - t0) * 180.0, 360.0); HICON old = gIconSpin; // positivo = sentido dos ponteiros do relógio
         gIconSpin = MakeIcon(GetSystemMetrics(SM_CXSMICON), false, false, gSpinAngle); UpdateTray();
         if (old) DestroyIcon(old);
     }
@@ -1523,7 +1526,9 @@ static void MoveToDesktop(HWND h, int which) {
                 }
             }
             if (h == gBTarget) BorderHide();
-            if (cfg.followMovedWindow) { vdm->SwitchDesktop(dst); gCurDesk = id; FocusWindow(h, false); }
+            // vai com ela: o foco, a borda e o ponteiro vão para a janela quando o deslize do ambiente acabar
+            // (a meio do deslize o Windows ainda a tem escondida e o Explorador roubava-lhe o foco)
+            if (cfg.followMovedWindow) { vdm->SwitchDesktop(dst); gCurDesk = id; gDeskFollow = h; SetTimer(gMsgWnd, TIMER_DESKFOCUS, 320, nullptr); }
         }
     } else Log(L"mover %p: sem ambiente desse lado (0x%08x / 0x%08x)", h, (unsigned)hr, (unsigned)adj);
     if (dst) dst->Release();
@@ -3281,11 +3286,10 @@ static void SaveUses() {
     fclose(f);
 }
 static bool EndsWith(const std::wstring& s, const wchar_t* e) { size_t n = wcslen(e); return s.size() >= n && s.compare(s.size() - n, n, e) == 0; }
-static void IndexApps() {
-    double t0 = Now();
-    std::map<std::wstring, HBITMAP> oldIcons;
-    for (auto& a : gApps) if (a.icon) oldIcons[a.id] = a.icon;
-    gApps.clear();
+// Lê a lista de aplicações do Windows (pasta "Aplicações"). Demora 1-3 s na primeira vez, por isso
+// corre numa thread à parte logo ao arrancar: o primeiro Ctrl+Espaço já encontra a lista pronta.
+static std::vector<AppEntry> ScanApps() {
+    std::vector<AppEntry> out;
     IShellItem* folder = nullptr; IEnumShellItems* en = nullptr;
     if (SUCCEEDED(SHGetKnownFolderItem(FOLDERID_AppsFolder, KF_FLAG_DEFAULT, nullptr, IID_IShellItem, (void**)&folder)) &&
         SUCCEEDED(folder->BindToHandler(nullptr, BHID_EnumItems, IID_IEnumShellItems, (void**)&en))) {
@@ -3298,10 +3302,7 @@ static void IndexApps() {
                 bool junk = EndsWith(li, L".url") || EndsWith(li, L".chm") || EndsWith(li, L".txt") || EndsWith(li, L".pdf") ||
                             EndsWith(li, L".htm") || EndsWith(li, L".html") || EndsWith(li, L".rtf") || li.find(L"http") == 0 ||
                             a.key.find(L"uninstall") == 0 || a.key.find(L"desinstalar") == 0;
-                if (!junk) {
-                    auto oi = oldIcons.find(a.id); if (oi != oldIcons.end()) { a.icon = oi->second; a.iconTried = true; oldIcons.erase(oi); }
-                    gApps.push_back(a);
-                }
+                if (!junk) out.push_back(a);
             }
             if (n) CoTaskMemFree(n);
             if (p) CoTaskMemFree(p);
@@ -3310,9 +3311,36 @@ static void IndexApps() {
     }
     if (en) en->Release();
     if (folder) folder->Release();
+    return out;
+}
+static void ApplyApps(std::vector<AppEntry>&& list, double ms) { // na thread principal: guarda a lista, mantém os ícones já lidos
+    std::map<std::wstring, HBITMAP> oldIcons;
+    for (auto& a : gApps) if (a.icon) oldIcons[a.id] = a.icon;
+    gApps = std::move(list);
+    for (auto& a : gApps) {
+        auto oi = oldIcons.find(a.id); if (oi != oldIcons.end()) { a.icon = oi->second; a.iconTried = true; oldIcons.erase(oi); }
+        auto u = gAppUses.find(a.id); a.uses = u == gAppUses.end() ? 0 : u->second;
+    }
     for (auto& kv : oldIcons) DeleteObject(kv.second);
-    for (auto& a : gApps) { auto u = gAppUses.find(a.id); a.uses = u == gAppUses.end() ? 0 : u->second; }
-    Log(L"lançador: %d aplicações indexadas em %.0f ms", (int)gApps.size(), (Now() - t0) * 1000);
+    Log(L"lançador: %d aplicações indexadas em %.0f ms", (int)gApps.size(), ms);
+}
+static void IndexApps() { double t0 = Now(); auto v = ScanApps(); ApplyApps(std::move(v), (Now() - t0) * 1000); }
+static const UINT WM_APP_INDEXED = WM_APP + 50;
+static bool gIndexing = false;
+static DWORD WINAPI IndexThread(LPVOID) {
+    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    double t0 = Now();
+    auto* v = new std::vector<AppEntry>(ScanApps());
+    CoUninitialize();
+    int ms = (int)((Now() - t0) * 1000);
+    if (!PostMessageW(gMsgWnd, WM_APP_INDEXED, (WPARAM)ms, (LPARAM)v)) delete v;
+    return 0;
+}
+static void IndexAppsAsync() {
+    if (gIndexing) return;
+    gIndexing = true;
+    HANDLE t = CreateThread(nullptr, 0, IndexThread, nullptr, 0, nullptr);
+    if (t) CloseHandle(t); else { gIndexing = false; IndexApps(); }
 }
 static int AppScore(const AppEntry& a, const std::wstring& q) {
     int bonus = std::min(a.uses, 50) * 6 - (int)a.key.size() / 3;
@@ -3369,7 +3397,7 @@ static void LauncherLaunch(int row) {
         ShellExecuteW(nullptr, L"open", target.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
 }
 // A lista de aplicações fica guardada; só se volta a ler a cada 10 minutos, com o lançador fechado.
-static void LauncherReindex() { if (gLauncher && !IsWindowVisible(gLauncher) && !gApps.empty()) IndexApps(); }
+static void LauncherReindex() { if (!gLauncher || !IsWindowVisible(gLauncher)) IndexAppsAsync(); }
 static HBITMAP AppIcon(AppEntry& a, int size) {
     if (a.iconTried) return a.icon;
     a.iconTried = true;
@@ -3520,7 +3548,7 @@ static void LauncherToggle() {
                                     0, 0, 100, 100, nullptr, nullptr, gInst, nullptr);
         DWORD round = 2; DwmSetWindowAttribute(gLauncher, DWMWA_WINDOW_CORNER_PREFERENCE_, &round, sizeof round);
         COLORREF bc = ToCR(cfg.c1); DwmSetWindowAttribute(gLauncher, 34 /*DWMWA_BORDER_COLOR*/, &bc, sizeof bc);
-        if (gApps.empty()) { LoadUses(); IndexApps(); }
+        if (gApps.empty() && !gIndexing) IndexApps(); // (normalmente a lista já foi lida ao arrancar)
     }
     Mon* m = FocusMon(); gLDpi = m ? m->dpi : 96;
     if (gLFontBig) DeleteObject(gLFontBig);
@@ -3857,6 +3885,13 @@ static LRESULT CALLBACK MsgProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_APP_ACTION: Log(L"tecla acao %d (atraso %d ms)", (int)wp, (int)(GetTickCount() - (DWORD)lp)); DoAction((Action)wp); return 0;
     case WM_APP_QUIT: PostQuitMessage(0); return 0;
     case WM_APP_SETTINGS: OpenSettings(); return 0;
+    case WM_APP_INDEXED: { // a lista de aplicações acabou de ser lida em segundo plano
+        auto* v = (std::vector<AppEntry>*)lp; gIndexing = false;
+        ApplyApps(std::move(*v), (double)wp); delete v;
+        if (gLauncher && IsWindowVisible(gLauncher)) { LauncherFilter(); LauncherResize(); }
+        SetTimer(h, TIMER_ICONWARM, 40, nullptr); // e os ícones das mais usadas, um de cada vez
+        return 0;
+    }
     case WM_APP_TRAY:
         // clique esquerdo: menu logo (o duplo clique, que abre as Configurações, é tratado pelo próprio menu);
         // os cliques que chegam logo a seguir ao menu fechar são os que o fecharam: não o reabrem
@@ -3868,6 +3903,14 @@ static LRESULT CALLBACK MsgProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         if (wp == TIMER_REAPPLY1 || wp == TIMER_REAPPLY2) { KillTimer(h, wp); if (!gDragging) LayoutAll(true); }
         else if (wp == TIMER_FIT) { KillTimer(h, wp); if (!gDragging) FitCheck(); }
         else if (wp == TIMER_CLOSEWATCH) CloseWatchTick();
+        else if (wp == TIMER_ICONWARM) { // ícones do que o Ctrl+Espaço mostra logo ao abrir (as mais usadas)
+            std::vector<int> top; for (int i = 0; i < (int)gApps.size(); i++) if (gApps[i].uses > 0 && !gApps[i].iconTried) top.push_back(i);
+            std::sort(top.begin(), top.end(), [](int a, int b) { return gApps[a].uses > gApps[b].uses; });
+            if (top.empty() || (gLauncher && IsWindowVisible(gLauncher))) { KillTimer(h, wp); return 0; }
+            int used = 0; for (auto& a : gApps) if (a.uses > 0 && a.iconTried) used++;
+            if (used >= kLRows) { KillTimer(h, wp); return 0; }
+            AppIcon(gApps[top[0]], MulDiv(26, GetDpiForSystem(), 96));
+        }
         else if (wp == TIMER_FGRETRY) {
             KillTimer(h, wp);
             HWND fg = GetForegroundWindow(); fg = fg ? GetAncestor(fg, GA_ROOT) : nullptr;
@@ -3957,6 +4000,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmd, int) {
     gIconBadge = MakeIcon(GetSystemMetrics(SM_CXSMICON), false, true);
     gTaskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
     AddTray();
+    LoadUses(); IndexAppsAsync(); // lista do lançador (Ctrl+Espaço) lida já em segundo plano
 
     RefreshMonitors();
     if (HWND fg = GetForegroundWindow()) SetForegroundDesk(fg);
