@@ -59,7 +59,7 @@
 #include <vector>
 
 #define APP_NAME L"Mosaico"
-#define VERSION L"0.7.0"
+#define VERSION L"0.7.1"
 
 // ---------------------------------------------------------------- constantes
 static const UINT WM_APP_ACTION = WM_APP + 1;
@@ -195,6 +195,7 @@ struct Config {
     bool anim = true, borderOn = true, warpCursor = true, focusFollowsMouse = true, followMovedWindow = true, areas = true, areaOsd = true;
     COLORREF c1 = 0x33ccff, c2 = 0x00ff99; // RGB
     int borderAlpha = 238;
+    int borderStyle = 0; // animação da borda: 0 deslize, 1 fade, 2 nenhuma
     std::wstring terminal = L"wt.exe";
     std::wstring rdpMac; // ip:porta do Mosaico do Mac, para o ponteiro acompanhar o foco por RDP
     std::vector<std::wstring> floatClasses, floatExes, ignoreExes;
@@ -246,6 +247,8 @@ static const char* kDefaultIni =
     "borda=1\r\n"
     "borda_px=3\r\n"
     "borda_ms=120\r\n"
+    "; animacao da borda ao mudar de janela: deslize, fade ou nenhuma\r\n"
+    "animacao_borda=deslize\r\n"
     "cor1=33ccff\r\n"
     "cor2=00ff99\r\n"
     "opacidade_borda=238\r\n"
@@ -288,6 +291,7 @@ static void LoadConfig() {
     cfg.borderOn = GetPrivateProfileIntW(g, L"borda", 1, gIni.c_str()) != 0;
     cfg.border = std::max(1, (int)GetPrivateProfileIntW(g, L"borda_px", 3, gIni.c_str()));
     cfg.borderMs = std::max(1, (int)GetPrivateProfileIntW(g, L"borda_ms", 120, gIni.c_str()));
+    { std::wstring st = Lower(IniStr(g, L"animacao_borda", L"deslize")); cfg.borderStyle = st == L"fade" ? 1 : st == L"nenhuma" ? 2 : 0; }
     cfg.c1 = ParseHex(IniStr(g, L"cor1", L"33ccff"), 0x33ccff);
     cfg.c2 = ParseHex(IniStr(g, L"cor2", L"00ff99"), 0x00ff99);
     cfg.borderAlpha = std::min(255, std::max(0, (int)GetPrivateProfileIntW(g, L"opacidade_borda", 238, gIni.c_str())));
@@ -611,8 +615,9 @@ static bool Animating() { return !gAnims.empty() || gBorderAnimating() || Launch
 static HDC gBDC; static HBITMAP gBBmp, gBOld; static uint32_t* gBBits; static int gBW = 0, gBH = 0;
 static HWND gBTarget = nullptr; static bool gBVisible = false;
 static RECT gBCur{}; static int gBRadius = 0, gBThick = 0, gBPrevW = 0, gBPrevH = 0, gBPrevBand = 0;
-// animações da borda: 1 deslizar para a janela nova, 2 aparecer (esbater + crescer), 3 desaparecer (esbater)
-enum { BA_NONE, BA_SLIDE, BA_APPEAR, BA_VANISH };
+// animações da borda: 1 deslizar para a janela nova, 2 aparecer (esbater + crescer), 3 desaparecer (esbater),
+// 4 fade (esbate na janela antiga e aparece na nova)
+enum { BA_NONE, BA_SLIDE, BA_APPEAR, BA_VANISH, BA_FADE };
 static int gBMode = BA_NONE; static double gBT0 = -1; static RECT gBFrom{}; static BYTE gBAlpha = 255, gBAlphaFrom = 255;
 
 static bool gBorderAnimating() { return gBMode != BA_NONE; }
@@ -709,7 +714,7 @@ static void BorderHide() { // esconde já (mudar de ambiente virtual, pausa)
     gBVisible = false; gBMode = BA_NONE;
 }
 static void BorderFadeOut() { // desaparece em esbatido (minimizar, fechar, foco numa janela sem borda)
-    if (!gBVisible || !cfg.anim) { BorderHide(); return; }
+    if (!gBVisible || cfg.borderStyle == 2) { BorderHide(); return; }
     if (gBMode == BA_VANISH) return;
     gBMode = BA_VANISH; gBT0 = Now(); gBAlphaFrom = gBAlpha;
 }
@@ -728,9 +733,9 @@ static void BorderSetTarget(HWND h) {
     bool wasVisible = gBVisible;
     gBTarget = h;
     Log(L"borda -> %p", h);
-    if (!cfg.anim) { gBMode = BA_NONE; BorderPut(LiveRect(h), 255); return; }
+    if (cfg.borderStyle == 2) { gBMode = BA_NONE; BorderPut(LiveRect(h), 255); return; }
     gBT0 = Now(); gBFrom = gBCur; gBAlphaFrom = wasVisible ? gBAlpha : 0;
-    gBMode = wasVisible ? BA_SLIDE : BA_APPEAR;
+    gBMode = !wasVisible ? BA_APPEAR : cfg.borderStyle == 1 ? BA_FADE : BA_SLIDE;
 }
 static RECT Inset(RECT r, int d) { return RECT{ r.left + d, r.top + d, r.right - d, r.bottom - d }; }
 static void BorderTick(double now) {
@@ -747,9 +752,12 @@ static void BorderTick(double now) {
     RECT live = LiveRect(gBTarget);
     if (gBMode == BA_SLIDE) {
         BorderPut(Lerp(gBFrom, live, e), (BYTE)lround(gBAlphaFrom + (255 - gBAlphaFrom) * e));
+    } else if (gBMode == BA_FADE) { // primeira metade: esbate no sítio antigo; segunda: aparece no novo
+        if (t < 0.5) BorderPut(gBFrom, (BYTE)lround(gBAlphaFrom * (1 - t * 2)));
+        else BorderPut(live, (BYTE)lround(255 * EaseOut((t - 0.5) * 2)));
     } else if (gBMode == BA_APPEAR) {
         Mon* m = MonOfWindow(gBTarget);
-        int grow = Scale(8, m ? m->dpi : 96);
+        int grow = cfg.borderStyle == 0 ? Scale(8, m ? m->dpi : 96) : 0; // no fade só esbate, sem crescer
         BorderPut(Inset(live, (int)lround(grow * (1 - e))), (BYTE)lround(255 * e));
     } else if (!Eq(live, gBCur) || !gBVisible || gBAlpha != 255) BorderPut(live, 255);
     if (gBMode != BA_NONE && t >= 1.0) {
@@ -2122,6 +2130,7 @@ static void SaveSettings() {
     IniWrite(g, L"duracao_ms", std::to_wstring(c.animMs)); IniWrite(g, L"borda", c.borderOn ? L"1" : L"0");
     IniWrite(g, L"borda_px", std::to_wstring(c.border)); IniWrite(g, L"borda_ms", std::to_wstring(c.borderMs));
     IniWrite(g, L"cor1", Hex(c.c1)); IniWrite(g, L"cor2", Hex(c.c2)); IniWrite(g, L"opacidade_borda", std::to_wstring(c.borderAlpha));
+    IniWrite(g, L"animacao_borda", c.borderStyle == 1 ? L"fade" : c.borderStyle == 2 ? L"nenhuma" : L"deslize");
     IniWrite(g, L"mover_rato", c.warpCursor ? L"1" : L"0"); IniWrite(g, L"foco_segue_rato", c.focusFollowsMouse ? L"1" : L"0");
     IniWrite(g, L"seguir_janela_movida", c.followMovedWindow ? L"1" : L"0");
     IniWrite(g, L"terminal", c.terminal);
@@ -2135,7 +2144,7 @@ static bool SettingsDirty() {
     const Config &a = gSS->c, &b = cfg;
     if (a.gap != b.gap || a.border != b.border || a.animMs != b.animMs || a.borderMs != b.borderMs || a.anim != b.anim ||
         a.borderOn != b.borderOn || a.warpCursor != b.warpCursor || a.focusFollowsMouse != b.focusFollowsMouse ||
-        a.followMovedWindow != b.followMovedWindow || a.areas != b.areas || a.areaOsd != b.areaOsd || a.c1 != b.c1 || a.c2 != b.c2 || a.borderAlpha != b.borderAlpha || a.terminal != b.terminal)
+        a.followMovedWindow != b.followMovedWindow || a.areas != b.areas || a.areaOsd != b.areaOsd || a.c1 != b.c1 || a.c2 != b.c2 || a.borderAlpha != b.borderAlpha || a.terminal != b.terminal || a.borderStyle != b.borderStyle)
         return true;
     for (int i = 0; i < kNumBinds; i++) if (gSS->binds[i].first != gBinds[i].mods || gSS->binds[i].second != gBinds[i].vk) return true;
     return false;
@@ -2245,7 +2254,7 @@ static void Txt(const std::wstring& s, RECT r, HFONT f, uint32_t col, UINT fmt =
 static int TxtW(const std::wstring& s, HFONT f) { SelectObject(gCv, f); SIZE z{}; GetTextExtentPoint32W(gCv, s.c_str(), (int)s.size(), &z); return z.cx; }
 
 // ---- elementos do ecrã (refeitos a cada mudança; servem para pintar e para saber onde se clicou)
-enum Kind { K_NAV = 1, K_TOGGLE, K_SLIDER, K_EDIT, K_PRESET, K_SWATCH, K_BIND, K_BINDBTN, K_BUTTON, K_SCROLL,
+enum Kind { K_NAV = 1, K_TOGGLE, K_SLIDER, K_EDIT, K_PRESET, K_SWATCH, K_BIND, K_BINDBTN, K_BUTTON, K_SCROLL, K_SEG,
             K_CARD = 50, K_HEAD, K_LABEL, K_PREVIEW, K_LOGO };
 struct Item { int k; RECT r; int id = 0, sub = 0; std::wstring t, d; bool scroll = false; bool off = false; };
 static std::vector<Item> gIt;
@@ -2265,6 +2274,7 @@ static const wchar_t* kPageIcons[] = { L"", L"", L"", L"" };
 static const uint32_t kPresets[][2] = { { 0x33ccff, 0x00ff99 }, { 0x89b4fa, 0xcba6f7 }, { 0xff79c6, 0xbd93f9 }, { 0xf38ba8, 0xfab387 },
                                         { 0xa6e3a1, 0x94e2d5 }, { 0xf9e2af, 0xfe640b }, { 0xffffff, 0x9399b2 } };
 static const int kNumPresets = sizeof kPresets / sizeof kPresets[0];
+static const wchar_t* kBorderStyles[] = { L"Deslize", L"Fade", L"Nenhuma" };
 
 static int Uid(const Item& i) { return i.k < K_CARD ? (i.k << 20) | (i.id << 8) | i.sub : 0; }
 static bool* TogRef(int id) {
@@ -2341,7 +2351,15 @@ static void Build() {
         toggle(card(rowD, L"Mostrar borda", L"Contorno com gradiente na janela que tem o foco."), T_BORDER);
         slider(card(row, L"Espessura", nullptr), S_BPX, !gSS->c.borderOn);
         slider(card(row, L"Opacidade", nullptr), S_ALPHA, !gSS->c.borderOn);
-        slider(card(rowD, L"Duração da animação", L"Tempo da borda a passar de uma janela para outra."), S_BMS, !gSS->c.borderOn);
+        {
+            RECT c = card(rowD, L"Animação", L"Como a borda passa de uma janela para outra.");
+            int w = D(86), h = D(30), g = D(4), cy = (c.top + c.bottom) / 2, xr = c.right - D(18);
+            for (int i = 2; i >= 0; i--) {
+                Item it{ K_SEG, { xr - w, cy - h / 2, xr, cy + h / 2 }, 1, i }; it.t = kBorderStyles[i]; it.off = !gSS->c.borderOn; push(it); xr -= w + g;
+            }
+            reserve(xr - D(8));
+        }
+        slider(card(rowD, L"Duração da animação", L"Tempo da borda a passar de uma janela para outra."), S_BMS, !gSS->c.borderOn || gSS->c.borderStyle == 2);
         head(L"Cores");
         {
             RECT c = card(rowD, L"Conjuntos", L"Gradientes prontos a usar.");
@@ -2596,6 +2614,14 @@ static void Paint(HDC dc) {
             focusRing(it, DF(5));
             break;
         }
+        case K_SEG: {
+            bool sel = gSS->c.borderStyle == it.sub; float a = it.off ? .4f : 1.f;
+            if (sel) { Grad g = AccentGrad(x, y, w, h); RR(x, y, w, h, DF(5), 0, a, 0, &g); }
+            else { RR(x, y, w, h, DF(5), hot && !it.off ? gP.ctrlHot : gP.ctrl, a); RR(x, y, w, h, DF(5), gP.ctrlStroke, a, DF(1)); }
+            Txt(it.t, it.r, sel ? gFHead : gFBody, it.off ? gP.dim : sel ? OnAccent() : gP.text, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            focusRing(it, DF(5));
+            break;
+        }
         case K_SCROLL: RR(x + (hot || gDragUid == uid ? 0 : DF(3)), y, hot || gDragUid == uid ? w : w - DF(6), h, DF(3), gP.dim, .7f); break;
         }
     };
@@ -2671,6 +2697,7 @@ static void Activate(Item it) {
         break;
     }
     case K_PRESET: gSS->c.c1 = kPresets[it.id][0]; gSS->c.c2 = kPresets[it.id][1]; break;
+    case K_SEG: if (!it.off) gSS->c.borderStyle = it.sub; break;
     case K_SWATCH: PickColor(it.id); break;
     case K_BIND:
         if (gSS->capturing == it.id) { EndCapture(); SetStatus(L"Cancelado."); }
