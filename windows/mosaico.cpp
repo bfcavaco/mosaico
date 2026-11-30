@@ -59,13 +59,13 @@
 #include <vector>
 
 #define APP_NAME L"Mosaico"
-#define VERSION L"0.7.4"
+#define VERSION L"0.7.5"
 
 // ---------------------------------------------------------------- constantes
 static const UINT WM_APP_ACTION = WM_APP + 1;
 static const UINT WM_APP_TRAY = WM_APP + 2;
 static const UINT WM_APP_QUIT = WM_APP + 3, WM_APP_SETTINGS = WM_APP + 4;
-static const UINT_PTR TIMER_REAPPLY1 = 1, TIMER_REAPPLY2 = 2, TIMER_SAFETY = 3, TIMER_RECONCILE = 4, TIMER_HOVER = 5, TIMER_DESKFOCUS = 6, TIMER_LAUNCHER = 7, TIMER_REINDEX = 8, TIMER_DESKSTEP = 9, TIMER_KBHOOK = 10, TIMER_REVEAL = 11, TIMER_OSD = 12, TIMER_TRAYCLICK = 13, TIMER_DISPLAY = 14, TIMER_UPDATE = 15, TIMER_UPDCHECK = 16;
+static const UINT_PTR TIMER_REAPPLY1 = 1, TIMER_REAPPLY2 = 2, TIMER_SAFETY = 3, TIMER_RECONCILE = 4, TIMER_HOVER = 5, TIMER_DESKFOCUS = 6, TIMER_LAUNCHER = 7, TIMER_REINDEX = 8, TIMER_DESKSTEP = 9, TIMER_KBHOOK = 10, TIMER_REVEAL = 11, TIMER_OSD = 12, TIMER_TRAYCLICK = 13, TIMER_DISPLAY = 14, TIMER_UPDATE = 15, TIMER_UPDCHECK = 16, TIMER_FIT = 17;
 static const UINT WM_APP_DISPLAY_SETTLED = WM_APP + 40, WM_APP_UPDCHECKED = WM_APP + 41;
 #ifndef DWMWA_WINDOW_CORNER_PREFERENCE_
 #define DWMWA_WINDOW_CORNER_PREFERENCE_ 33
@@ -777,6 +777,22 @@ static void BorderFollow() { // a janela com foco mexeu-se (arrasto, redimension
 }
 
 // ---------------------------------------------------------------- layout
+// Janelas com tamanho mínimo maior do que o espaço que o mosaico lhes dá (ex.: Configurações, algumas apps):
+// o Windows não as deixa encolher e elas sairiam para o monitor ao lado. O Mosaico aprende o tamanho que
+// cada uma recusou (gMinSz) e passa a pô-la desse tamanho, empurrada para dentro do monitor.
+static std::map<HWND, SIZE> gMinSz;
+static RECT FitTarget(HWND h, RECT to, Mon* m) {
+    auto it = gMinSz.find(h); if (it == gMinSz.end() || !m) return to;
+    RECT r = to;
+    if (W(r) < it->second.cx) r.right = r.left + it->second.cx;
+    if (H(r) < it->second.cy) r.bottom = r.top + it->second.cy;
+    int g = GapFor(m); RECT wa{ m->work.left + g, m->work.top + g, m->work.right - g, m->work.bottom - g };
+    if (r.right > wa.right) OffsetRect(&r, wa.right - r.right, 0);
+    if (r.left < wa.left) OffsetRect(&r, wa.left - r.left, 0);
+    if (r.bottom > wa.bottom) OffsetRect(&r, 0, wa.bottom - r.bottom);
+    if (r.top < wa.top) OffsetRect(&r, 0, wa.top - r.top);
+    return r;
+}
 static void Layout(Ws* ws, bool animate) {
     if (!ws || gPaused) return;
     Mon* m = MonByName(ws->mon); if (!m) return;
@@ -788,8 +804,29 @@ static void Layout(Ws* ws, bool animate) {
         if (n->hwnd == ws->full) {
             MoveTo(n->hwnd, m->full, anim);
             SetWindowPos(n->hwnd, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
-        } else MoveTo(n->hwnd, n->rect, anim);
+        } else MoveTo(n->hwnd, FitTarget(n->hwnd, n->rect, m), anim);
     }
+    SetTimer(gMsgWnd, TIMER_FIT, 350, nullptr); // depois de as janelas assentarem, confirma que nenhuma saiu do monitor
+}
+// Confirma o tamanho real das janelas em mosaico: a que ficou maior do que o pedido e sai do monitor
+// fica registada em gMinSz e o mosaico desse monitor é refeito (já a contar com isso)
+static void FitCheck() {
+    if (gPaused || !gAnims.empty()) { SetTimer(gMsgWnd, TIMER_FIT, 200, nullptr); return; }
+    std::set<Ws*> redo;
+    for (auto& kv : gWins) {
+        HWND h = kv.first; Ws* ws = kv.second.ws;
+        if (!ws || kv.second.floating || ws->full == h || !IsWindowVisible(h) || IsIconic(h) || Cloaked(h) || gHidden.count(h) || gHiding.count(h)) continue;
+        Mon* m = MonByName(ws->mon); if (!m) continue;
+        RECT v = Visual(h), wa = m->work;
+        bool out = v.right > wa.right + 1 || v.left < wa.left - 1 || v.bottom > wa.bottom + 1 || v.top < wa.top - 1;
+        if (!out) continue;
+        SIZE need{ W(v), H(v) }; auto it = gMinSz.find(h);
+        if (it != gMinSz.end() && it->second.cx >= need.cx && it->second.cy >= need.cy) continue; // já contava com isto
+        gMinSz[h] = SIZE{ std::max(need.cx, it != gMinSz.end() ? it->second.cx : 0L), std::max(need.cy, it != gMinSz.end() ? it->second.cy : 0L) };
+        Log(L"janela %p não encolhe abaixo de %dx%d: fica dentro do monitor", h, (int)gMinSz[h].cx, (int)gMinSz[h].cy);
+        redo.insert(ws);
+    }
+    for (Ws* ws : redo) Layout(ws, true);
 }
 static void LayoutAll(bool animate) { for (auto& kv : gWs) Layout(kv.second, animate); }
 
@@ -834,6 +871,7 @@ static void AddWindow(HWND h, bool ownMonitor) {
 }
 static void UnhideWin(HWND h);
 static void RemoveWindow(HWND h) {
+    gMinSz.erase(h);
     auto it = gWins.find(h); if (it == gWins.end()) return;
     Ws* ws = it->second.ws; gWins.erase(it);
     gHiding.erase(h);
@@ -3627,6 +3665,7 @@ static LRESULT CALLBACK MsgProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_TIMER:
         if (wp == TIMER_REAPPLY1 || wp == TIMER_REAPPLY2) { KillTimer(h, wp); if (!gDragging) LayoutAll(true); }
+        else if (wp == TIMER_FIT) { KillTimer(h, wp); if (!gDragging) FitCheck(); }
         else if (wp == TIMER_RECONCILE) { KillTimer(h, wp); Reconcile(); }
         else if (wp == TIMER_SAFETY) { if (!gDragging) Reconcile(); }
         else if (wp == TIMER_HOVER) { HoverTick(); if (!gPaused && !gDragging) BorderFollow(); } // rede de segurança: janelas cujo movimento não gera eventos (consolas)
