@@ -59,7 +59,7 @@
 #include <vector>
 
 #define APP_NAME L"Mosaico"
-#define VERSION L"0.7.2"
+#define VERSION L"0.7.3"
 
 // ---------------------------------------------------------------- constantes
 static const UINT WM_APP_ACTION = WM_APP + 1;
@@ -2327,10 +2327,14 @@ static int BindGroup(int i) {
     return 0;
 }
 
+// Janela estreita (ex.: metade de um monitor no mosaico): barra lateral só com ícones e controlos mais curtos,
+// para a janela caber no espaço que o mosaico lhe dá (nunca sai do ecrã, nem a borda)
+static bool Compact(int W) { return W < D(760); }
+static int NavW(int W) { return Compact(W) ? D(60) : D(240); }
 static void Build() {
     gIt.clear();
     RECT cr; GetClientRect(gSettings, &cr); int W = cr.right, H = cr.bottom;
-    int navW = D(240), bar = D(68);
+    int navW = NavW(W), bar = D(68); bool compact = Compact(W);
     for (int i = 0; i < 4; i++) { Item it{ K_NAV, { D(8), D(80) + i * D(40), navW - D(8), D(80) + i * D(40) + D(36) }, i }; it.t = kPages[i]; gIt.push_back(it); }
     int bw = D(120), bh = D(32), by = H - bar + (bar - bh) / 2;
     // sem botão Guardar: cada alteração aplica-se sozinha (ApplySoon)
@@ -2352,7 +2356,7 @@ static void Build() {
         Item it{ K_RESET, { c.right - D(14) - bs, cy - bs / 2, c.right - D(14), cy + bs / 2 }, rid }; it.off = !ResetChanged(rid); push(it);
     };
     auto toggle = [&](RECT c, int id, bool off = false) { Item it{ K_TOGGLE, right(c, D(40), D(20)), id }; it.off = off; push(it); reserve(it.r.left - D(124)); if (id != T_AUTO) resetBtn(c, 100 + id); };
-    auto slider = [&](RECT c, int id, bool off = false) { Item it{ K_SLIDER, right(c, D(200), D(28)), id }; it.off = off; push(it); reserve(it.r.left - D(104)); resetBtn(c, 200 + id); };
+    auto slider = [&](RECT c, int id, bool off = false) { Item it{ K_SLIDER, right(c, compact ? D(120) : D(200), D(28)), id }; it.off = off; push(it); reserve(it.r.left - D(104)); resetBtn(c, 200 + id); };
     auto button = [&](RECT c, int id, const wchar_t* t) { Item it{ K_BUTTON, right(c, D(120), D(32)), id }; it.t = t; push(it); reserve(it.r.left - D(16)); };
     int rowD = D(70), row = D(54);
     switch (gPage) {
@@ -2369,7 +2373,7 @@ static void Build() {
         toggle(card(rowD, L"Mostrar a área ao trocar", L"O número da área aparece por instantes no centro do monitor."), T_OSD);
         toggle(card(rowD, L"Ir com a janela movida", L"Ao mover uma janela para outra área ou ambiente, muda também para lá."), T_FOLLOW);
         head(L"Sistema");
-        { RECT c = card(rowD, L"Terminal", L"Programa aberto pelo atalho do terminal."); Item it{ K_EDIT, right(c, D(280), D(32)) }; push(it); reserve(it.r.left - D(16)); resetBtn(c, R_TERM); }
+        { RECT c = card(rowD, L"Terminal", L"Programa aberto pelo atalho do terminal."); Item it{ K_EDIT, right(c, compact ? D(170) : D(280), D(32)) }; push(it); reserve(it.r.left - D(16)); resetBtn(c, R_TERM); }
         toggle(card(rowD, L"Iniciar com o Windows", L"Arranca como administrador ao entrar na sessão. Pede confirmação."), T_AUTO);
         break;
     }
@@ -2381,7 +2385,7 @@ static void Build() {
         slider(card(row, L"Opacidade", nullptr), S_ALPHA, !gSS->c.borderOn);
         {
             RECT c = card(rowD, L"Animação", L"Como a borda passa de uma janela para outra.");
-            int w = D(86), h = D(30), g = D(4), cy = (c.top + c.bottom) / 2, xr = c.right - D(52);
+            int w = compact ? D(66) : D(86), h = D(30), g = D(4), cy = (c.top + c.bottom) / 2, xr = c.right - D(52);
             resetBtn(c, R_BSTYLE);
             for (int i = 2; i >= 0; i--) {
                 Item it{ K_SEG, { xr - w, cy - h / 2, xr, cy + h / 2 }, 1, i }; it.t = kBorderStyles[i]; it.off = !gSS->c.borderOn; push(it); xr -= w + g;
@@ -2392,7 +2396,7 @@ static void Build() {
         head(L"Cores");
         {
             RECT c = card(rowD, L"Conjuntos", L"Gradientes prontos a usar.");
-            int s = D(28), g = D(10), cy = (c.top + c.bottom) / 2, xr = c.right - D(52);
+            int s = D(28), g = compact ? D(6) : D(10), cy = (c.top + c.bottom) / 2, xr = c.right - D(52);
             for (int i = kNumPresets - 1; i >= 0; i--) { Item it{ K_PRESET, { xr - s, cy - s / 2, xr, cy + s / 2 }, i }; push(it); xr -= s + g; }
             reserve(xr - D(8));
         }
@@ -2413,11 +2417,12 @@ static void Build() {
             head(groups[gi]);
             for (int i = 0; i < kNumBinds; i++) {
                 if (BindGroup(i) != gi) continue;
-                Item it{ K_BIND, { x0, y, x1, y + D(48) }, i }; it.t = gBinds[i].label; push(it);
-                int bs = D(32), cy = y + D(24);
+                int rh = compact ? D(72) : D(48); // estreita: nome em cima, teclas por baixo
+                Item it{ K_BIND, { x0, y, x1, y + rh }, i }; it.t = gBinds[i].label; it.sub = compact; push(it);
+                int bs = D(32), cy = y + rh / 2;
                 Item c{ K_BINDBTN, { x1 - D(10) - bs, cy - bs / 2, x1 - D(10), cy + bs / 2 }, i, 2 }; c.off = !gSS->binds[i].second; push(c);
                 Item r{ K_BINDBTN, { x1 - D(14) - 2 * bs, cy - bs / 2, x1 - D(14) - bs, cy + bs / 2 }, i, 1 }; r.off = BindIsDefault(i); push(r);
-                y += D(48) + D(2);
+                y += rh + D(2);
             }
         }
         break;
@@ -2523,10 +2528,10 @@ static void Paint(HDC dc) {
     CvEnsure(W, H);
     SetClip(cr);
     { HBRUSH b = CreateSolidBrush(ToCR(gP.bg)); FillRect(gCv, &cr, b); DeleteObject(b); }
-    int navW = D(240), bar = D(68);
-    // cabeçalho da barra lateral
-    DrawLogo(DF(20), DF(26), DF(22));
-    Txt(L"Mosaico", RECT{ D(52), D(22), navW, D(52) }, gFHead, gP.text);
+    int navW = NavW(W), bar = D(68); bool compact = Compact(W);
+    // cabeçalho da barra lateral (estreita: só o logótipo)
+    DrawLogo(compact ? (float)(navW - D(22)) / 2 : DF(20), DF(26), DF(22));
+    if (!compact) Txt(L"Mosaico", RECT{ D(52), D(22), navW, D(52) }, gFHead, gP.text);
     auto focusRing = [&](const Item& it, float rad) {
         if (gKbFocus && Uid(it) == gFocusUid) {
             RECT r = it.r; InflateRect(&r, D(3), D(3));
@@ -2541,8 +2546,11 @@ static void Paint(HDC dc) {
             bool sel = it.id == gPage;
             if (sel || hot) RR(x, y, w, h, DF(5), sel ? gP.navSel : gP.navHot);
             if (sel) { Grad g = AccentGrad(x, y + h / 2 - DF(8), DF(3), DF(16)); RR(x, y + h / 2 - DF(8), DF(3), DF(16), DF(1.5f), 0, 1, 0, &g); }
-            Txt(kPageIcons[it.id], RECT{ it.r.left + D(14), it.r.top, it.r.left + D(40), it.r.bottom }, gFIcon, gP.text);
-            Txt(it.t, RECT{ it.r.left + D(46), it.r.top, it.r.right, it.r.bottom }, gFBody, gP.text);
+            if (compact) Txt(kPageIcons[it.id], it.r, gFIcon, gP.text, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            else {
+                Txt(kPageIcons[it.id], RECT{ it.r.left + D(14), it.r.top, it.r.left + D(40), it.r.bottom }, gFIcon, gP.text);
+                Txt(it.t, RECT{ it.r.left + D(46), it.r.top, it.r.right, it.r.bottom }, gFBody, gP.text);
+            }
             focusRing(it, DF(5));
             break;
         }
@@ -2619,8 +2627,13 @@ static void Paint(HDC dc) {
             bool rowHot = hot || ((gHot >> 20) == K_BINDBTN && ((gHot >> 8) & 0xfff) == it.id);
             RR(x, y, w, h, DF(6), rowHot || cap ? gP.cardHot : gP.card); RR(x, y, w, h, DF(6), gP.stroke, 1, DF(1));
             if (cap) { Grad g = AccentGrad(x, y, w, h); RR(x, y, w, h, DF(6), 0, 1, DF(1.5f), &g); }
-            Txt(it.t, RECT{ it.r.left + D(20), it.r.top, it.r.right - D(320), it.r.bottom }, gFBody, gP.text);
-            DrawKeys(it.id, it.r.right - D(96), (it.r.top + it.r.bottom) / 2, 1.f);
+            if (it.sub) { // janela estreita: nome em cima, teclas por baixo (à esquerda dos botões)
+                Txt(it.t, RECT{ it.r.left + D(20), it.r.top + D(8), it.r.right - D(96), it.r.top + D(34) }, gFBody, gP.text);
+                DrawKeys(it.id, it.r.right - D(96), it.r.top + D(50), 1.f);
+            } else {
+                Txt(it.t, RECT{ it.r.left + D(20), it.r.top, it.r.right - D(320), it.r.bottom }, gFBody, gP.text);
+                DrawKeys(it.id, it.r.right - D(96), (it.r.top + it.r.bottom) / 2, 1.f);
+            }
             focusRing(it, DF(6));
             break;
         }
@@ -2830,7 +2843,7 @@ static LRESULT CALLBACK SettingsProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         if (h == gBTarget) BorderFollow(); // os eventos do Windows ignoram o próprio Mosaico: a borda segue à mão
         return 0;
     case WM_MOVE: if (h == gBTarget) BorderFollow(); break;
-    case WM_GETMINMAXINFO: { auto* mm = (MINMAXINFO*)lp; UINT d = GetDpiForWindow(h); mm->ptMinTrackSize = { MulDiv(780, d, 96), MulDiv(520, d, 96) }; return 0; }
+    case WM_GETMINMAXINFO: { auto* mm = (MINMAXINFO*)lp; UINT d = GetDpiForWindow(h); mm->ptMinTrackSize = { MulDiv(420, d, 96), MulDiv(360, d, 96) }; // pequeno: tem de caber no espaço do mosaico return 0; }
     case WM_DPICHANGED: {
         gSDpi = HIWORD(wp); MakeFonts(); SendMessageW(gEdit, WM_SETFONT, (WPARAM)gFBody, FALSE);
         RECT* r = (RECT*)lp; SetWindowPos(h, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER | SWP_NOACTIVATE);
