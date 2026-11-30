@@ -59,13 +59,13 @@
 #include <vector>
 
 #define APP_NAME L"Mosaico"
-#define VERSION L"0.7.7"
+#define VERSION L"0.7.8"
 
 // ---------------------------------------------------------------- constantes
 static const UINT WM_APP_ACTION = WM_APP + 1;
 static const UINT WM_APP_TRAY = WM_APP + 2;
 static const UINT WM_APP_QUIT = WM_APP + 3, WM_APP_SETTINGS = WM_APP + 4;
-static const UINT_PTR TIMER_REAPPLY1 = 1, TIMER_REAPPLY2 = 2, TIMER_SAFETY = 3, TIMER_RECONCILE = 4, TIMER_HOVER = 5, TIMER_DESKFOCUS = 6, TIMER_LAUNCHER = 7, TIMER_REINDEX = 8, TIMER_DESKSTEP = 9, TIMER_KBHOOK = 10, TIMER_REVEAL = 11, TIMER_OSD = 12, TIMER_TRAYCLICK = 13, TIMER_DISPLAY = 14, TIMER_UPDATE = 15, TIMER_UPDCHECK = 16, TIMER_FIT = 17;
+static const UINT_PTR TIMER_REAPPLY1 = 1, TIMER_REAPPLY2 = 2, TIMER_SAFETY = 3, TIMER_RECONCILE = 4, TIMER_HOVER = 5, TIMER_DESKFOCUS = 6, TIMER_LAUNCHER = 7, TIMER_REINDEX = 8, TIMER_DESKSTEP = 9, TIMER_KBHOOK = 10, TIMER_REVEAL = 11, TIMER_OSD = 12, TIMER_TRAYCLICK = 13, TIMER_DISPLAY = 14, TIMER_UPDATE = 15, TIMER_UPDCHECK = 16, TIMER_FIT = 17, TIMER_CLOSEWATCH = 18;
 static const UINT WM_APP_DISPLAY_SETTLED = WM_APP + 40, WM_APP_UPDCHECKED = WM_APP + 41;
 #ifndef DWMWA_WINDOW_CORNER_PREFERENCE_
 #define DWMWA_WINDOW_CORNER_PREFERENCE_ 33
@@ -1210,7 +1210,31 @@ static void ActFull() {
     Layout(ws, true);
     BorderSetTarget(cur);
 }
-static void ActClose() { HWND cur = Focused(); if (cur) PostMessageW(cur, WM_CLOSE, 0, 0); }
+// Fechar com o atalho: muitas apps desaparecem logo do ecrã mas só destroem a janela segundos depois
+// (a terminar em segundo plano). A borda vigia a janela e sai assim que ela deixa de se ver.
+static HWND gCloseWatch; static DWORD gCloseWatchT0;
+static bool VisiblyGone(HWND h) {
+    if (!IsWindow(h) || !IsWindowVisible(h) || IsIconic(h) || Cloaked(h)) return true;
+    BYTE a = 255; DWORD fl = 0;
+    if ((GetWindowLongW(h, GWL_EXSTYLE) & WS_EX_LAYERED) && GetLayeredWindowAttributes(h, nullptr, &a, &fl) && (fl & LWA_ALPHA) && a == 0) return true;
+    RECT r = Visual(h); if (W(r) <= 1 || H(r) <= 1) return true;
+    return MonitorFromRect(&r, MONITOR_DEFAULTTONULL) == nullptr; // atirada para fora dos ecrãs
+}
+static void WatchClose(HWND h) {
+    if (!h || h != gBTarget) return;
+    gCloseWatch = h; gCloseWatchT0 = GetTickCount();
+    SetTimer(gMsgWnd, TIMER_CLOSEWATCH, 15, nullptr);
+}
+static void CloseWatchTick() {
+    HWND h = gCloseWatch;
+    if (!h || h != gBTarget || GetTickCount() - gCloseWatchT0 > 6000) { KillTimer(gMsgWnd, TIMER_CLOSEWATCH); gCloseWatch = nullptr; return; }
+    if (VisiblyGone(h)) {
+        Log(L"borda: %p fechou-se no ecrã (%d ms)", h, (int)(GetTickCount() - gCloseWatchT0));
+        KillTimer(gMsgWnd, TIMER_CLOSEWATCH); gCloseWatch = nullptr;
+        BorderFadeOut();
+    }
+}
+static void ActClose() { HWND cur = Focused(); if (cur) { PostMessageW(cur, WM_CLOSE, 0, 0); WatchClose(cur); } }
 static void ActQuit() {
     HWND cur = Focused(); if (!cur) return;
     static DWORD pid; GetWindowThreadProcessId(cur, &pid);
@@ -1218,6 +1242,7 @@ static void ActQuit() {
         DWORD p = 0; GetWindowThreadProcessId(h, &p);
         if (p == pid && IsWindowVisible(h) && GetAncestor(h, GA_ROOT) == h) PostMessageW(h, WM_CLOSE, 0, 0);
         return TRUE; }, 0);
+    WatchClose(cur);
 }
 
 // Abrir um programa sem herdar privilégios de administrador (via o Explorador)
@@ -2206,7 +2231,7 @@ void CALLBACK WinEvt(HWINEVENTHOOK, DWORD ev, HWND h, LONG idObj, LONG idChild, 
     case EVENT_OBJECT_HIDE: case EVENT_SYSTEM_MINIMIZESTART:
         if (ev == EVENT_SYSTEM_MINIMIZESTART) LogMinimize(h);
         if (gWins.count(h)) SetTimer(gMsgWnd, TIMER_RECONCILE, 30, nullptr); // confirma daqui a pouco
-        if (h == gBTarget && ev == EVENT_SYSTEM_MINIMIZESTART) BorderFadeOut();
+        if (h == gBTarget) BorderFadeOut(); // minimizada ou escondida (muitas apps escondem-se antes de fechar)
         return;
     case EVENT_SYSTEM_MOVESIZESTART: gDragging = h; gDragStart = Visual(h); return;
     case EVENT_SYSTEM_MOVESIZEEND: OnMoveSizeEnd(h); return;
@@ -3653,7 +3678,12 @@ static void StartUpdate(const std::wstring& best, const std::string& bestVer, bo
     TrayBalloon(L"Mosaico", (L"A compilar a versão " + nv + L"... O Mosaico reinicia sozinho quando acabar.").c_str(), NIIF_INFO);
     SetTimer(gMsgWnd, TIMER_UPDATE, 50, nullptr);
 }
-static void TrayMenu() {
+static DWORD gTrayMenuClosed; // quando o menu do ícone fechou (para não reabrir com o clique que o fechou)
+static bool CursorOnTrayIcon() {
+    NOTIFYICONIDENTIFIER id{ sizeof id }; id.hWnd = gNid.hWnd; id.uID = gNid.uID;
+    RECT r; POINT p; return SUCCEEDED(Shell_NotifyIconGetRect(&id, &r)) && GetCursorPos(&p) && PtInRect(&r, p);
+}
+static void TrayMenu(bool leftClick = false) {
     HMENU m = CreatePopupMenu();
     AppendMenuW(m, MF_STRING | MF_GRAYED, 0, gPaused ? L"Mosaico " VERSION L" (em pausa)" : L"Mosaico " VERSION);
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
@@ -3674,8 +3704,12 @@ static void TrayMenu() {
     AppendMenuW(m, MF_STRING, 9, L"Sair");
     POINT p; GetCursorPos(&p); SetForegroundWindow(gMsgWnd);
     MenuTheme();
+    DWORD t0 = GetTickCount();
     int c = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, p.x, p.y, 0, gMsgWnd, nullptr);
     DestroyMenu(m);
+    gTrayMenuClosed = GetTickCount();
+    // o menu abre logo ao primeiro clique; um segundo clique rápido no ícone fecha-o e abre as Configurações
+    if (!c && leftClick && gTrayMenuClosed - t0 < GetDoubleClickTime() && CursorOnTrayIcon()) c = 10;
     switch (c) {
     case 10: OpenSettings(); break;
     case 11: CheckUpdates(true); break;
@@ -3727,15 +3761,16 @@ static LRESULT CALLBACK MsgProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_APP_QUIT: PostQuitMessage(0); return 0;
     case WM_APP_SETTINGS: OpenSettings(); return 0;
     case WM_APP_TRAY:
-        // clique esquerdo: menu, mas só depois de ver que não é um duplo clique (esse abre as Configurações)
-        if (LOWORD(lp) == WM_LBUTTONUP) SetTimer(h, TIMER_TRAYCLICK, GetDoubleClickTime(), nullptr);
-        else if (LOWORD(lp) == WM_LBUTTONDBLCLK) { KillTimer(h, TIMER_TRAYCLICK); OpenSettings(); }
+        // clique esquerdo: menu logo (o duplo clique, que abre as Configurações, é tratado pelo próprio menu);
+        // os cliques que chegam logo a seguir ao menu fechar são os que o fecharam: não o reabrem
+        if (LOWORD(lp) == WM_LBUTTONUP || LOWORD(lp) == WM_LBUTTONDBLCLK) { if (GetTickCount() - gTrayMenuClosed > 250) TrayMenu(true); }
         else if (LOWORD(lp) == WM_RBUTTONUP || LOWORD(lp) == WM_CONTEXTMENU) TrayMenu();
         else if (LOWORD(lp) == NIN_BALLOONUSERCLICK && !gUpdNotified.empty() && !gUpdating) CheckUpdates(true); // clicou no aviso de versão nova
         return 0;
     case WM_TIMER:
         if (wp == TIMER_REAPPLY1 || wp == TIMER_REAPPLY2) { KillTimer(h, wp); if (!gDragging) LayoutAll(true); }
         else if (wp == TIMER_FIT) { KillTimer(h, wp); if (!gDragging) FitCheck(); }
+        else if (wp == TIMER_CLOSEWATCH) CloseWatchTick();
         else if (wp == TIMER_RECONCILE) { KillTimer(h, wp); Reconcile(); }
         else if (wp == TIMER_SAFETY) { if (!gDragging) Reconcile(); }
         else if (wp == TIMER_HOVER) { HoverTick(); if (!gPaused && !gDragging) BorderFollow(); } // rede de segurança: janelas cujo movimento não gera eventos (consolas)
