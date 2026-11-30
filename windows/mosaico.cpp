@@ -26,6 +26,7 @@
 #include <uxtheme.h>
 #include <vssym32.h>
 #include <winhttp.h>
+#include <wtsapi32.h>
 #ifdef _MSC_VER
 // compilar com: cl /O2 /EHsc /std:c++17 /utf-8 mosaico.cpp /link /SUBSYSTEM:WINDOWS
 #pragma comment(lib, "ws2_32.lib")
@@ -43,6 +44,7 @@
 #pragma comment(lib, "msimg32.lib")
 #pragma comment(lib, "uxtheme.lib")
 #pragma comment(lib, "winhttp.lib")
+#pragma comment(lib, "wtsapi32.lib")
 #pragma comment(linker, "\"/manifestdependency:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
 #endif
 #include <algorithm>
@@ -59,7 +61,7 @@
 #include <vector>
 
 #define APP_NAME L"Mosaico"
-#define VERSION L"0.7.9"
+#define VERSION L"0.8.0"
 
 // ---------------------------------------------------------------- constantes
 static const UINT WM_APP_ACTION = WM_APP + 1;
@@ -975,17 +977,32 @@ static POINT gHoverPt{ LONG_MIN, LONG_MIN }; static HWND gHoverCand = nullptr; s
 static bool OnVisibleDesk(HWND h) { return IsWindowVisible(h) && !IsIconic(h) && !Cloaked(h); }
 // Por RDP o ponteiro que se vê é o do Mac, que o Windows não consegue mover. Se o Mosaico do Mac
 // estiver configurado em [rdp] mac=, envia-lhe por UDP o ponto e os monitores, e é ele que o move.
+// Endereço IPv4 do computador que está ligado por RDP a esta sessão (o Mac), ou vazio
+static std::wstring RdpClientIp() {
+    WTS_CLIENT_ADDRESS* a = nullptr; DWORD n = 0; std::wstring ip;
+    if (WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTSClientAddress, (LPWSTR*)&a, &n) && a) {
+        if (a->AddressFamily == AF_INET) {
+            wchar_t b[32]; swprintf_s(b, L"%u.%u.%u.%u", a->Address[2], a->Address[3], a->Address[4], a->Address[5]); ip = b;
+        }
+        WTSFreeMemory(a);
+    }
+    return ip;
+}
 static void MoveCursor(int x, int y) {
     SetCursorPos(x, y);
-    if (cfg.rdpMac.empty() || !GetSystemMetrics(SM_REMOTESESSION)) return;
+    if (!GetSystemMetrics(SM_REMOTESESSION)) return;
+    // sem [rdp] mac= na configuração, envia para o próprio computador que está ligado por RDP
+    std::wstring target = !cfg.rdpMac.empty() ? cfg.rdpMac : RdpClientIp();
+    if (target.empty()) return;
     static SOCKET sock = INVALID_SOCKET; static sockaddr_in dst{}; static std::wstring dstFor;
-    if (dstFor != cfg.rdpMac) {
-        dstFor = cfg.rdpMac;
+    if (dstFor != target) {
+        dstFor = target;
+        Log(L"rdp: ponteiro enviado para %s", target.c_str());
         if (sock == INVALID_SOCKET) { WSADATA wd; WSAStartup(MAKEWORD(2, 2), &wd); sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP); }
-        std::wstring ip = cfg.rdpMac; int port = 47811;
+        std::wstring ip = target; int port = 47811;
         size_t c = ip.rfind(L':'); if (c != std::wstring::npos) { port = _wtoi(ip.c_str() + c + 1); ip = ip.substr(0, c); }
         dst = {}; dst.sin_family = AF_INET; dst.sin_port = htons((u_short)port);
-        if (InetPtonW(AF_INET, ip.c_str(), &dst.sin_addr) != 1) { Log(L"rdp: endereço inválido %s", cfg.rdpMac.c_str()); dst.sin_port = 0; }
+        if (InetPtonW(AF_INET, ip.c_str(), &dst.sin_addr) != 1) { Log(L"rdp: endereço inválido %s", target.c_str()); dst.sin_port = 0; }
     }
     if (sock == INVALID_SOCKET || !dst.sin_port) return;
     char buf[1024]; int n = snprintf(buf, sizeof buf, "MOSAICO CURSOR %d %d ", x, y);
@@ -1234,7 +1251,7 @@ static void CloseWatchTick() {
         BorderFadeOut();
     }
 }
-static void ActClose() { HWND cur = Focused(); if (cur) { PostMessageW(cur, WM_CLOSE, 0, 0); WatchClose(cur); } }
+static void ActClose() { HWND cur = Focused(); if (cur) { if (cur == gBTarget) BorderHide(); PostMessageW(cur, WM_CLOSE, 0, 0); } } // a borda sai já
 static void ActQuit() {
     HWND cur = Focused(); if (!cur) return;
     static DWORD pid; GetWindowThreadProcessId(cur, &pid);
@@ -1242,7 +1259,7 @@ static void ActQuit() {
         DWORD p = 0; GetWindowThreadProcessId(h, &p);
         if (p == pid && IsWindowVisible(h) && GetAncestor(h, GA_ROOT) == h) PostMessageW(h, WM_CLOSE, 0, 0);
         return TRUE; }, 0);
-    WatchClose(cur);
+    BorderHide(); // a borda sai já, sem esperar que a app feche
 }
 
 // Abrir um programa sem herdar privilégios de administrador (via o Explorador)
@@ -2250,6 +2267,8 @@ void CALLBACK WinEvt(HWINEVENTHOOK, DWORD ev, HWND h, LONG idObj, LONG idChild, 
 static HWND gSettings = nullptr;
 static void RefreshIcons();
 static void CheckUpdates(bool manual);
+static std::wstring gUpdMsg; // resultado da última procura (aparece no Sobre, sem janelas por cima)
+static int gOpenPage = -1;   // página com que as Configurações abrem (-1 = Geral)
 static void StartUpdate(const std::wstring& best, const std::string& bestVer, bool fromRepo, bool ask = true);
 static bool AutostartInstalled();
 static int SetAutostart(bool on);
@@ -2591,7 +2610,8 @@ static void Build() {
             std::wstring nv(gUpdAvailVer.begin(), gUpdAvailVer.end()), v = VERSION;
             std::wstring t, d;
             t = nv.empty() ? L"Versão " + v : L"Há uma versão nova: " + nv;
-            d = nv.empty() ? L"Procura no repositório se há uma versão mais recente." : L"Tens a " + v + L". O Mosaico fecha, compila e volta a abrir sozinho.";
+            d = !nv.empty() ? L"Tens a " + v + L". O Mosaico fecha, compila e volta a abrir sozinho."
+              : !gUpdMsg.empty() ? gUpdMsg : L"Procura no repositório se há uma versão mais recente.";
             button(card(rowD, t.c_str(), d.c_str()), B_UPDATE, nv.empty() ? L"Procurar" : L"Atualizar");
         }
         head(L"Ficheiros");
@@ -2935,7 +2955,7 @@ static void Activate(Item it) {
         case B_FOLDER: ShellExecuteW(nullptr, L"open", gDir.c_str(), nullptr, nullptr, SW_SHOWNORMAL); break;
         case B_UPDATE:
             if (!gUpdAvailVer.empty()) StartUpdate(gUpdAvailPath, gUpdAvailVer, gUpdAvailRepo, false);
-            else { SetStatus(L"A procurar atualizações..."); CheckUpdates(true); }
+            else { gUpdMsg = L"A procurar no repositório..."; CheckUpdates(true); }
             break;
         case B_RESETALL: {
             Config d; d.floatClasses = cfg.floatClasses; d.floatExes = cfg.floatExes; d.ignoreExes = cfg.ignoreExes; gSS->c = d;
@@ -2987,7 +3007,7 @@ static void ApplyFrameTheme(HWND h) {
 static LRESULT CALLBACK SettingsProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
     case WM_CREATE: {
-        gSettings = h; gSDpi = GetDpiForWindow(h); gPage = 0; gScroll = gScrollTo = 0; gHot = gPress = gFocusUid = gDragUid = 0;
+        gSettings = h; gSDpi = GetDpiForWindow(h); gPage = gOpenPage >= 0 ? gOpenPage : 0; gOpenPage = -1; gScroll = gScrollTo = 0; gHot = gPress = gFocusUid = gDragUid = 0;
         gKbFocus = false; gEditFocus = false; gStatus.clear(); gKnob.clear();
         MakeFonts(); ApplyFrameTheme(h);
         gEdit = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | ES_AUTOHSCROLL, 0, 0, 10, 10, h, (HMENU)100, gInst, nullptr);
@@ -3146,6 +3166,13 @@ static LRESULT CALLBACK SettingsProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     return DefWindowProcW(h, msg, wp, lp);
+}
+static void OpenSettings();
+// Abre as Configurações já numa página (3 = Sobre)
+static void OpenSettingsAt(int page) {
+    if (gSettings) { gPage = page; gScroll = gScrollTo = 0; EndCapture(); SetStatus(L""); Refresh(); }
+    else gOpenPage = page;
+    OpenSettings();
 }
 static void OpenSettings() {
     if (gSettings) { ShowWindow(gSettings, SW_SHOWNORMAL); SetForegroundWindow(gSettings); return; }
@@ -3641,10 +3668,10 @@ static void UpdatesChecked(bool manual, bool repoOk) {
     }
     if (best.empty() || !(ParseVer(cur8) < ParseVer(bestVer))) {
         if (!gUpdAvailVer.empty()) { gUpdAvailVer.clear(); UpdateTray(); }
-        if (manual)
-            MessageBoxW(nullptr, (L"Já tens a versão mais recente (" + std::wstring(VERSION) + L")." +
-                        (repoOk ? L"" : L"\n\nNão consegui ligar ao repositório; só vi as Transferências.")).c_str(),
-                        L"Mosaico", MB_ICONINFORMATION | MB_SETFOREGROUND | MB_TOPMOST);
+        if (manual) {
+            gUpdMsg = repoOk ? L"Tens a versão mais recente." : L"Sem ligação ao repositório. Tenta outra vez daqui a pouco.";
+            if (gSettings) PostMessageW(gSettings, WM_APP + 22, 0, 0);
+        }
         return;
     }
     bool isNew = gUpdAvailVer != bestVer;
@@ -3658,7 +3685,8 @@ static void UpdatesChecked(bool manual, bool repoOk) {
         TrayBalloon(L"Mosaico: versão nova", (L"Há a versão " + nv + L" (tens a " + VERSION + L"). Clica aqui para atualizar.").c_str(), NIIF_INFO);
         return;
     }
-    StartUpdate(best, bestVer, fromRepo);
+    // procura manual: o Sobre passa a mostrar o botão Atualizar (é por lá que se atualiza)
+    gUpdMsg.clear();
 }
 static void StartUpdate(const std::wstring& best, const std::string& bestVer, bool fromRepo, bool ask) {
     Log(L"atualizações: nova %S em %s", bestVer.c_str(), best.c_str());
@@ -3666,18 +3694,22 @@ static void StartUpdate(const std::wstring& best, const std::string& bestVer, bo
     std::wstring ps1 = exe; ps1 = ps1.substr(0, ps1.find_last_of(L"\\/") + 1) + L"atualizar.ps1";
     std::wstring nv(bestVer.begin(), bestVer.end());
     if (GetFileAttributesW(ps1.c_str()) == INVALID_FILE_ATTRIBUTES) {
-        MessageBoxW(nullptr, (L"Há uma versão nova (" + nv + (fromRepo ? L") no repositório" : L") em Transferências") + L", mas não encontrei o atualizar.ps1 em\n" + ps1).c_str(), L"Mosaico", MB_ICONWARNING | MB_SETFOREGROUND | MB_TOPMOST);
+        gUpdMsg = L"Não encontrei o atualizar.ps1 em " + ps1;
+        TrayBalloon(L"Mosaico", gUpdMsg.c_str(), NIIF_WARNING);
+        if (gSettings) PostMessageW(gSettings, WM_APP + 22, 0, 0);
         return;
     }
-    if (ask && MessageBoxW(nullptr, (L"Há uma versão nova do Mosaico: " + nv + L" (tens a " + VERSION + L"), " + (fromRepo ? L"no repositório" : L"nas Transferências") + L".\n\nAtualizar agora? O Mosaico fecha, compila e volta a abrir sozinho.").c_str(),
-                    L"Mosaico", MB_YESNO | MB_ICONQUESTION | MB_SETFOREGROUND | MB_TOPMOST) != IDYES) return;
+    (void)ask; // já não pergunta: quem chama é sempre um clique em "Atualizar" ou a opção automática
     SaveSession(); // a atualização reinicia o Mosaico: cada janela volta para a sua área
     std::wstring args = L"-NoProfile -ExecutionPolicy Bypass -File \"" + ps1 + L"\" -Fonte \"" + best + L"\"";
     Log(L"atualizações: a correr %s %s", ps1.c_str(), args.c_str());
     SHELLEXECUTEINFOW se{}; se.cbSize = sizeof se; se.fMask = SEE_MASK_NOCLOSEPROCESS; se.lpVerb = L"open";
     se.lpFile = L"powershell.exe"; se.lpParameters = args.c_str(); se.nShow = SW_SHOWMINNOACTIVE;
     if (!ShellExecuteExW(&se)) {
-        MessageBoxW(nullptr, L"Não consegui arrancar o atualizar.ps1.", L"Mosaico", MB_ICONWARNING | MB_SETFOREGROUND | MB_TOPMOST); return;
+        gUpdMsg = L"Não consegui arrancar o atualizar.ps1.";
+        TrayBalloon(L"Mosaico", gUpdMsg.c_str(), NIIF_WARNING);
+        if (gSettings) PostMessageW(gSettings, WM_APP + 22, 0, 0);
+        return;
     }
     gUpdProc = se.hProcess; gUpdVer = nv; gUpdating = true; gUpdPulse = 0; UpdateTray();
     TrayBalloon(L"Mosaico", (L"A compilar a versão " + nv + L"... O Mosaico reinicia sozinho quando acabar.").c_str(), NIIF_INFO);
@@ -3717,7 +3749,7 @@ static void TrayMenu(bool leftClick = false) {
     if (!c && leftClick && gTrayMenuClosed - t0 < GetDoubleClickTime() && CursorOnTrayIcon()) c = 10;
     switch (c) {
     case 10: OpenSettings(); break;
-    case 11: CheckUpdates(true); break;
+    case 11: gUpdMsg = L"A procurar no repositório..."; OpenSettingsAt(3); CheckUpdates(true); break;
     case 12: if (!gUpdAvailVer.empty()) StartUpdate(gUpdAvailPath, gUpdAvailVer, gUpdAvailRepo, false); break;
     case 1: SetPaused(!gPaused); break;
     case 2: Relayout(); break;
@@ -3770,7 +3802,7 @@ static LRESULT CALLBACK MsgProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         // os cliques que chegam logo a seguir ao menu fechar são os que o fecharam: não o reabrem
         if (LOWORD(lp) == WM_LBUTTONUP || LOWORD(lp) == WM_LBUTTONDBLCLK) { if (GetTickCount() - gTrayMenuClosed > 250) TrayMenu(true); }
         else if (LOWORD(lp) == WM_RBUTTONUP || LOWORD(lp) == WM_CONTEXTMENU) TrayMenu();
-        else if (LOWORD(lp) == NIN_BALLOONUSERCLICK && !gUpdNotified.empty() && !gUpdating) CheckUpdates(true); // clicou no aviso de versão nova
+        else if (LOWORD(lp) == NIN_BALLOONUSERCLICK && !gUpdNotified.empty() && !gUpdating) OpenSettingsAt(3); // clicou no aviso de versão nova: o Sobre tem o botão Atualizar
         return 0;
     case WM_TIMER:
         if (wp == TIMER_REAPPLY1 || wp == TIMER_REAPPLY2) { KillTimer(h, wp); if (!gDragging) LayoutAll(true); }
@@ -3829,8 +3861,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmd, int) {
     HANDLE mtx = CreateMutexW(nullptr, TRUE, L"Local\\MosaicoWM");
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
         HWND o = FindWindowW(L"MosaicoMsg", nullptr);
-        if (o && args.find(L"--configuracoes") != std::wstring::npos) { AllowSetForegroundWindow(ASFW_ANY); PostMessageW(o, WM_APP_SETTINGS, 0, 0); return 0; }
-        MessageBoxW(nullptr, L"O Mosaico já está a correr (ícone na bandeja).", APP_NAME, MB_ICONINFORMATION | MB_SETFOREGROUND | MB_TOPMOST);
+        // abrir o Mosaico outra vez abre as Configurações do que já está a correr
+        if (o) { AllowSetForegroundWindow(ASFW_ANY); PostMessageW(o, WM_APP_SETTINGS, 0, 0); }
         return 0;
     }
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
