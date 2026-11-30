@@ -59,7 +59,7 @@
 #include <vector>
 
 #define APP_NAME L"Mosaico"
-#define VERSION L"0.7.8"
+#define VERSION L"0.7.9"
 
 // ---------------------------------------------------------------- constantes
 static const UINT WM_APP_ACTION = WM_APP + 1;
@@ -2231,7 +2231,12 @@ void CALLBACK WinEvt(HWINEVENTHOOK, DWORD ev, HWND h, LONG idObj, LONG idChild, 
     case EVENT_OBJECT_HIDE: case EVENT_SYSTEM_MINIMIZESTART:
         if (ev == EVENT_SYSTEM_MINIMIZESTART) LogMinimize(h);
         if (gWins.count(h)) SetTimer(gMsgWnd, TIMER_RECONCILE, 30, nullptr); // confirma daqui a pouco
-        if (h == gBTarget) BorderFadeOut(); // minimizada ou escondida (muitas apps escondem-se antes de fechar)
+        // minimizada, ou escondida de facto (muitas apps escondem-se antes de fechar). Algumas apps mandam o
+        // aviso "escondida" da janela principal quando escondem só uma parte dela: essas continuam visíveis.
+        if (h == gBTarget && (ev == EVENT_SYSTEM_MINIMIZESTART || !IsWindowVisible(h) || Cloaked(h))) {
+            Log(L"borda: %p %s, a borda sai", h, ev == EVENT_SYSTEM_MINIMIZESTART ? L"minimizada" : L"escondida");
+            BorderFadeOut();
+        }
         return;
     case EVENT_SYSTEM_MOVESIZESTART: gDragging = h; gDragStart = Visual(h); return;
     case EVENT_SYSTEM_MOVESIZEEND: OnMoveSizeEnd(h); return;
