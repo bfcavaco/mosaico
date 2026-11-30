@@ -61,13 +61,13 @@
 #include <vector>
 
 #define APP_NAME L"Mosaico"
-#define VERSION L"0.8.2"
+#define VERSION L"0.8.3"
 
 // ---------------------------------------------------------------- constantes
 static const UINT WM_APP_ACTION = WM_APP + 1;
 static const UINT WM_APP_TRAY = WM_APP + 2;
 static const UINT WM_APP_QUIT = WM_APP + 3, WM_APP_SETTINGS = WM_APP + 4;
-static const UINT_PTR TIMER_REAPPLY1 = 1, TIMER_REAPPLY2 = 2, TIMER_SAFETY = 3, TIMER_RECONCILE = 4, TIMER_HOVER = 5, TIMER_DESKFOCUS = 6, TIMER_LAUNCHER = 7, TIMER_REINDEX = 8, TIMER_DESKSTEP = 9, TIMER_KBHOOK = 10, TIMER_REVEAL = 11, TIMER_OSD = 12, TIMER_TRAYCLICK = 13, TIMER_DISPLAY = 14, TIMER_UPDATE = 15, TIMER_UPDCHECK = 16, TIMER_FIT = 17, TIMER_CLOSEWATCH = 18;
+static const UINT_PTR TIMER_REAPPLY1 = 1, TIMER_REAPPLY2 = 2, TIMER_SAFETY = 3, TIMER_RECONCILE = 4, TIMER_HOVER = 5, TIMER_DESKFOCUS = 6, TIMER_LAUNCHER = 7, TIMER_REINDEX = 8, TIMER_DESKSTEP = 9, TIMER_KBHOOK = 10, TIMER_REVEAL = 11, TIMER_OSD = 12, TIMER_TRAYCLICK = 13, TIMER_DISPLAY = 14, TIMER_UPDATE = 15, TIMER_UPDCHECK = 16, TIMER_FIT = 17, TIMER_CLOSEWATCH = 18, TIMER_FGRETRY = 19;
 static const UINT WM_APP_DISPLAY_SETTLED = WM_APP + 40, WM_APP_UPDCHECKED = WM_APP + 41;
 #ifndef DWMWA_WINDOW_CORNER_PREFERENCE_
 #define DWMWA_WINDOW_CORNER_PREFERENCE_ 33
@@ -733,8 +733,19 @@ static bool BorderWanted(HWND h) {
     if (m && Eq(v, m->full)) return false;
     return true;
 }
+// Porque é que uma janela que recebeu o foco fica sem borda (vai para o registo, uma vez por janela)
+static void LogNoBorder(HWND h) {
+    static std::set<HWND> seen; if (!h || seen.count(h)) return; seen.insert(h); if (seen.size() > 500) seen.clear();
+    const wchar_t* why = !cfg.borderOn ? L"borda desligada" : gPaused ? L"em pausa" : !IsWindowVisible(h) ? L"invisível"
+        : IsIconic(h) ? L"minimizada" : GetAncestor(h, GA_ROOT) != h ? L"não é de topo" : Cloaked(h) ? L"escondida pelo Windows (cloaked)" : nullptr;
+    LONG st = GetWindowLongW(h, GWL_STYLE), ex = GetWindowLongW(h, GWL_EXSTYLE); RECT r = Visual(h);
+    if (!why) why = (st & WS_CHILD) ? L"filha" : (ex & WS_EX_TOOLWINDOW) ? L"janela de ferramentas" : (ex & WS_EX_NOACTIVATE) ? L"não ativável"
+        : ((st & WS_CAPTION) != WS_CAPTION && !(st & WS_THICKFRAME)) ? L"sem moldura" : BlacklistedClass(ClassOf(h)) ? L"classe excluída"
+        : (W(r) < 40 || H(r) < 30) ? L"muito pequena" : L"ecrã inteiro";
+    Log(L"sem borda %p: %s (classe %s, %s, estilo %08lx/%08lx, %ldx%ld)", h, why, ClassOf(h).c_str(), ExeOf(h).c_str(), st, ex, W(r), H(r));
+}
 static void BorderSetTarget(HWND h) {
-    if (!BorderWanted(h)) { gBTarget = h; BorderFadeOut(); return; }
+    if (!BorderWanted(h)) { LogNoBorder(h); gBTarget = h; BorderFadeOut(); return; }
     if (h == gBTarget && gBVisible && gBMode != BA_VANISH) return;
     bool wasVisible = gBVisible;
     gBTarget = h;
@@ -2153,6 +2164,9 @@ static void OnForeground(HWND h) {
     if (gLauncherWnd && h != gLauncherWnd && IsWindowVisible(gLauncherWnd)) LauncherHide();
     if (!h || IsOwn(h)) return;
     BorderSetTarget(h); // primeiro a borda: é o que se vê
+    // Algumas apps (ex.: as webapps instaladas pelo Edge/Chrome) ativam primeiro uma janela auxiliar
+    // e só depois a janela a sério, sem novo aviso: confirma daqui a pouco quem ficou à frente
+    if (!BorderWanted(h)) SetTimer(gMsgWnd, TIMER_FGRETRY, 150, nullptr);
     UpdateLocHook(h);
     if (Eligible(h)) {
         gDeskHint = h;
@@ -3815,6 +3829,11 @@ static LRESULT CALLBACK MsgProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         if (wp == TIMER_REAPPLY1 || wp == TIMER_REAPPLY2) { KillTimer(h, wp); if (!gDragging) LayoutAll(true); }
         else if (wp == TIMER_FIT) { KillTimer(h, wp); if (!gDragging) FitCheck(); }
         else if (wp == TIMER_CLOSEWATCH) CloseWatchTick();
+        else if (wp == TIMER_FGRETRY) {
+            KillTimer(h, wp);
+            HWND fg = GetForegroundWindow(); fg = fg ? GetAncestor(fg, GA_ROOT) : nullptr;
+            if (fg && !IsOwn(fg) && (fg != gBTarget || !gBVisible) && BorderWanted(fg)) { Log(L"foco confirmado em %p", fg); OnForeground(fg); }
+        }
         else if (wp == TIMER_RECONCILE) { KillTimer(h, wp); Reconcile(); }
         else if (wp == TIMER_SAFETY) { if (!gDragging) Reconcile(); }
         else if (wp == TIMER_HOVER) { HoverTick(); if (!gPaused && !gDragging) BorderFollow(); } // rede de segurança: janelas cujo movimento não gera eventos (consolas)
