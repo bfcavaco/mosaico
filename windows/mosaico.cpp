@@ -59,7 +59,7 @@
 #include <vector>
 
 #define APP_NAME L"Mosaico"
-#define VERSION L"0.7.5"
+#define VERSION L"0.7.6"
 
 // ---------------------------------------------------------------- constantes
 static const UINT WM_APP_ACTION = WM_APP + 1;
@@ -2913,7 +2913,7 @@ static LRESULT CALLBACK SettingsProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         if (h == gBTarget) BorderFollow(); // os eventos do Windows ignoram o próprio Mosaico: a borda segue à mão
         return 0;
     case WM_MOVE: if (h == gBTarget) BorderFollow(); break;
-    case WM_GETMINMAXINFO: { auto* mm = (MINMAXINFO*)lp; UINT d = GetDpiForWindow(h); mm->ptMinTrackSize = { MulDiv(420, d, 96), MulDiv(360, d, 96) }; // pequeno: tem de caber no espaço do mosaico return 0; }
+    case WM_GETMINMAXINFO: { auto* mm = (MINMAXINFO*)lp; UINT d = GetDpiForWindow(h); mm->ptMinTrackSize = { MulDiv(420, d, 96), MulDiv(360, d, 96) }; return 0; } // pequeno: tem de caber no espaço do mosaico
     case WM_DPICHANGED: {
         gSDpi = HIWORD(wp); MakeFonts(); SendMessageW(gEdit, WM_SETFONT, (WPARAM)gFBody, FALSE);
         RECT* r = (RECT*)lp; SetWindowPos(h, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER | SWP_NOACTIVATE);
