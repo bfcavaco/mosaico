@@ -61,7 +61,7 @@
 #include <vector>
 
 #define APP_NAME L"Mosaico"
-#define VERSION L"0.8.3"
+#define VERSION L"0.8.4"
 
 // ---------------------------------------------------------------- constantes
 static const UINT WM_APP_ACTION = WM_APP + 1;
@@ -1330,6 +1330,7 @@ static void Launch(const std::wstring& cmdline) {
 
 // ---------------------------------------------------------------- pausa / bandeja
 static HICON gIconPaused;
+static bool gUpdChecking = false; // a procurar versões novas (o botão do Sobre roda)
 static bool gUpdating = false; static HANDLE gUpdProc = nullptr; static std::wstring gUpdVer; static int gUpdPulse = 0;
 // versão nova encontrada e ainda não instalada: ponto cor de laranja no ícone e "Atualizar para…" no menu
 static std::string gUpdAvailVer; static std::wstring gUpdAvailPath; static bool gUpdAvailRepo = false;
@@ -2625,10 +2626,15 @@ static void Build() {
         {
             std::wstring nv(gUpdAvailVer.begin(), gUpdAvailVer.end()), v = VERSION;
             std::wstring t, d;
-            t = nv.empty() ? L"Versão " + v : L"Há uma versão nova: " + nv;
-            d = !nv.empty() ? L"Tens a " + v + L". O Mosaico fecha, compila e volta a abrir sozinho."
+            t = gUpdating ? L"A atualizar para a versão " + gUpdVer : nv.empty() ? L"Versão " + v : L"Há uma versão nova: " + nv;
+            d = gUpdating ? L"A compilar... O Mosaico fecha e volta a abrir sozinho quando acabar."
+              : !nv.empty() ? L"Tens a " + v + L". O Mosaico fecha, compila e volta a abrir sozinho."
               : !gUpdMsg.empty() ? gUpdMsg : L"Procura no repositório se há uma versão mais recente.";
             button(card(rowD, t.c_str(), d.c_str()), B_UPDATE, nv.empty() ? L"Procurar" : L"Atualizar");
+            if (gUpdating || gUpdChecking) { // a trabalhar: o botão mostra um ícone a rodar e não aceita cliques
+                gIt.back().off = true; gIt.back().sub = 99;
+                SetTimer(gSettings, TIMER_UI, 15, nullptr);
+            }
         }
         head(L"Ficheiros");
         button(card(rowD, L"Configuração", gIni.c_str()), B_INI, L"Abrir");
@@ -2854,6 +2860,18 @@ static void Paint(HDC dc) {
             break;
         }
         case K_BUTTON: {
+            if (it.sub == 99) { // a procurar / a atualizar: 8 pontos em roda, o mais forte a girar (1 volta por segundo)
+                RR(x, y, w, h, DF(5), gP.ctrl); RR(x, y, w, h, DF(5), gP.ctrlStroke, 1, DF(1));
+                float cx = x + w / 2, cy = y + h / 2, rr = h * .27f, dr = DF(1.9f);
+                double ph = fmod(Now(), 1.0) * 8;
+                for (int i = 0; i < 8; i++) {
+                    float an = i * 3.14159265f / 4 - 3.14159265f / 2;
+                    double k = fmod(ph - i + 16, 8.0); // 0 = o ponto da frente; os outros vão apagando atrás dele
+                    float a = (float)(1.0 - k / 8.0 * .85);
+                    RR(cx + rr * cosf(an) - dr, cy + rr * sinf(an) - dr, 2 * dr, 2 * dr, dr, gP.text, a);
+                }
+                break;
+            }
             bool accent = it.id == B_SAVE && !it.off;
             if (accent) {
                 Grad g = AccentGrad(x, y, w, h); RR(x, y, w, h, DF(5), 0, 1, 0, &g);
@@ -2900,6 +2918,7 @@ static void ApplySoon() { if (gSettings && gSS && SettingsDirty()) SetTimer(gSet
 static void Refresh() { if (!gSettings) return; Build(); InvalidateRect(gSettings, nullptr, FALSE); ApplySoon(); }
 static bool UiAnimating() {
     if (fabsf(gScroll - gScrollTo) > .5f) return true;
+    if (gPage == 3 && (gUpdating || gUpdChecking)) return true; // botão Atualizar a rodar
     for (auto& kv : gKnob) { Item* it = FindUid(kv.first); if (it && fabsf(kv.second - (*TogRef(it->id) ? 1.f : 0.f)) > .001f) return true; }
     return false;
 }
@@ -2966,6 +2985,7 @@ static void Activate(Item it) {
         EndCapture();
         break;
     case K_BUTTON:
+        if (it.sub == 99) break; // a procurar / a atualizar: ignora cliques
         switch (it.id) {
         case B_CANCEL:
             EndCapture(); KillTimer(gSettings, TIMER_APPLY);
@@ -2977,6 +2997,7 @@ static void Activate(Item it) {
         case B_UPDATE:
             if (!gUpdAvailVer.empty()) StartUpdate(gUpdAvailPath, gUpdAvailVer, gUpdAvailRepo, false);
             else { gUpdMsg = L"A procurar no repositório..."; CheckUpdates(true); }
+            Build(); // o botão passa logo a rodar
             break;
         case B_RESETALL: {
             Config d; d.floatClasses = cfg.floatClasses; d.floatExes = cfg.floatExes; d.ignoreExes = cfg.ignoreExes; gSS->c = d;
@@ -3660,7 +3681,7 @@ static DWORD WINAPI UpdFetchThread(LPVOID manual) {
     PostMessageW(gMsgWnd, WM_APP_UPDCHECKED, (WPARAM)(manual != nullptr), ok);
     return 0;
 }
-static bool gUpdChecking = false; static std::string gUpdNotified;
+static std::string gUpdNotified;
 static void CheckUpdates(bool manual = true) {
     if (gUpdating || gUpdChecking) return;
     gUpdChecking = true;
