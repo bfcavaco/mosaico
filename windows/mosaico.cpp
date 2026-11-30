@@ -59,7 +59,7 @@
 #include <vector>
 
 #define APP_NAME L"Mosaico"
-#define VERSION L"0.7.3"
+#define VERSION L"0.7.4"
 
 // ---------------------------------------------------------------- constantes
 static const UINT WM_APP_ACTION = WM_APP + 1;
@@ -196,6 +196,7 @@ struct Config {
     COLORREF c1 = 0x33ccff, c2 = 0x00ff99; // RGB
     int borderAlpha = 238;
     int borderStyle = 0; // animação da borda: 0 deslize, 1 fade, 2 nenhuma
+    bool autoUpdate = false; // instalar versões novas sem perguntar (desligado por defeito)
     std::wstring terminal = L"wt.exe";
     std::wstring rdpMac; // ip:porta do Mosaico do Mac, para o ponteiro acompanhar o foco por RDP
     std::vector<std::wstring> floatClasses, floatExes, ignoreExes;
@@ -249,6 +250,8 @@ static const char* kDefaultIni =
     "borda_ms=120\r\n"
     "; animacao da borda ao mudar de janela: deslize, fade ou nenhuma\r\n"
     "animacao_borda=deslize\r\n"
+    "; instalar versoes novas sozinho, sem perguntar: 1 ligado, 0 desligado\r\n"
+    "atualizar_sozinho=0\r\n"
     "cor1=33ccff\r\n"
     "cor2=00ff99\r\n"
     "opacidade_borda=238\r\n"
@@ -298,6 +301,7 @@ static void LoadConfig() {
     cfg.warpCursor = GetPrivateProfileIntW(g, L"mover_rato", 1, gIni.c_str()) != 0;
     cfg.focusFollowsMouse = GetPrivateProfileIntW(g, L"foco_segue_rato", 1, gIni.c_str()) != 0;
     cfg.followMovedWindow = GetPrivateProfileIntW(g, L"seguir_janela_movida", 1, gIni.c_str()) != 0;
+    cfg.autoUpdate = GetPrivateProfileIntW(g, L"atualizar_sozinho", 0, gIni.c_str()) != 0;
     cfg.areas = GetPrivateProfileIntW(g, L"areas_por_monitor", 1, gIni.c_str()) != 0;
     cfg.areaOsd = GetPrivateProfileIntW(g, L"indicador_area", 1, gIni.c_str()) != 0;
     cfg.areaOsdMs = std::min(10000, std::max(200, (int)GetPrivateProfileIntW(g, L"indicador_area_ms", 1800, gIni.c_str())));
@@ -1228,11 +1232,19 @@ static void Launch(const std::wstring& cmdline) {
 // ---------------------------------------------------------------- pausa / bandeja
 static HICON gIconPaused;
 static bool gUpdating = false; static HANDLE gUpdProc = nullptr; static std::wstring gUpdVer; static int gUpdPulse = 0;
+// versão nova encontrada e ainda não instalada: ponto cor de laranja no ícone e "Atualizar para…" no menu
+static std::string gUpdAvailVer; static std::wstring gUpdAvailPath; static bool gUpdAvailRepo = false;
+static HICON gIconBadge = nullptr, gIconSpin = nullptr; static float gSpinAngle = 0;
+static HICON MakeIcon(int s, bool paused = false, bool badge = false, float angle = 0);
 static void UpdateTray() {
     gNid.uFlags = NIF_TIP | NIF_ICON;
     if (gUpdating) {
         swprintf_s(gNid.szTip, L"Mosaico: a atualizar para %s...", gUpdVer.c_str());
-        gNid.hIcon = (gUpdPulse & 1) && gIconPaused ? gIconPaused : gIcon; // pulsa enquanto compila
+        gNid.hIcon = gIconSpin ? gIconSpin : gIcon; // roda enquanto compila, como no Mac
+    } else if (!gUpdAvailVer.empty() && gIconBadge) {
+        std::wstring nv(gUpdAvailVer.begin(), gUpdAvailVer.end());
+        swprintf_s(gNid.szTip, L"Mosaico: há a versão %s", nv.c_str());
+        gNid.hIcon = gIconBadge;
     } else {
         wcscpy_s(gNid.szTip, gPaused ? L"Mosaico (em pausa)" : L"Mosaico");
         gNid.hIcon = gPaused && gIconPaused ? gIconPaused : gIcon;
@@ -1247,12 +1259,17 @@ static void TrayBalloon(const wchar_t* title, const wchar_t* text, DWORD icon) {
 static void UpdateTick() { // enquanto o atualizar.ps1 corre; se terminar e nós ainda estamos vivos (10 s depois), falhou
     static int grace = 0;
     if (!gUpdating) { KillTimer(gMsgWnd, TIMER_UPDATE); return; }
-    gUpdPulse++; UpdateTray();
+    gUpdPulse++;
+    { // ícone a rodar (~1 volta por 2 s, como no Mac)
+        gSpinAngle -= 9; HICON old = gIconSpin;
+        gIconSpin = MakeIcon(GetSystemMetrics(SM_CXSMICON), false, false, gSpinAngle); UpdateTray();
+        if (old) DestroyIcon(old);
+    }
     if (gUpdProc && WaitForSingleObject(gUpdProc, 0) == WAIT_OBJECT_0) {
         DWORD code = 0; GetExitCodeProcess(gUpdProc, &code); CloseHandle(gUpdProc); gUpdProc = nullptr; grace = 0;
         Log(L"atualizações: script terminou (código %lu)", code);
     }
-    if (gUpdProc || ++grace < 20) return; // em sucesso o script termina-nos antes disto
+    if (gUpdProc || ++grace < 200) return; // (10 s a 50 ms) em sucesso o script termina-nos antes disto
     grace = 0;
     gUpdating = false; KillTimer(gMsgWnd, TIMER_UPDATE); UpdateTray();
     Log(L"atualizações: falhou, continua a %s", VERSION);
@@ -2095,6 +2112,8 @@ void CALLBACK WinEvt(HWINEVENTHOOK, DWORD ev, HWND h, LONG idObj, LONG idChild, 
 // método da borda) e o texto com o ClearType do Windows. Segue o tema claro/escuro do Windows.
 static HWND gSettings = nullptr;
 static void RefreshIcons();
+static void CheckUpdates(bool manual);
+static void StartUpdate(const std::wstring& best, const std::string& bestVer, bool fromRepo, bool ask = true);
 static bool AutostartInstalled();
 static int SetAutostart(bool on);
 
@@ -2132,7 +2151,7 @@ static void SaveSettings() {
     IniWrite(g, L"cor1", Hex(c.c1)); IniWrite(g, L"cor2", Hex(c.c2)); IniWrite(g, L"opacidade_borda", std::to_wstring(c.borderAlpha));
     IniWrite(g, L"animacao_borda", c.borderStyle == 1 ? L"fade" : c.borderStyle == 2 ? L"nenhuma" : L"deslize");
     IniWrite(g, L"mover_rato", c.warpCursor ? L"1" : L"0"); IniWrite(g, L"foco_segue_rato", c.focusFollowsMouse ? L"1" : L"0");
-    IniWrite(g, L"seguir_janela_movida", c.followMovedWindow ? L"1" : L"0");
+    IniWrite(g, L"seguir_janela_movida", c.followMovedWindow ? L"1" : L"0"); IniWrite(g, L"atualizar_sozinho", c.autoUpdate ? L"1" : L"0");
     IniWrite(g, L"terminal", c.terminal);
     for (int i = 0; i < kNumBinds; i++) IniWrite(L"atalhos", gBinds[i].key, ComboText(gSS->binds[i].first, gSS->binds[i].second, false));
     IniWrite(g, L"areas_por_monitor", c.areas ? L"1" : L"0"); IniWrite(g, L"indicador_area", c.areaOsd ? L"1" : L"0");
@@ -2144,7 +2163,7 @@ static bool SettingsDirty() {
     const Config &a = gSS->c, &b = cfg;
     if (a.gap != b.gap || a.border != b.border || a.animMs != b.animMs || a.borderMs != b.borderMs || a.anim != b.anim ||
         a.borderOn != b.borderOn || a.warpCursor != b.warpCursor || a.focusFollowsMouse != b.focusFollowsMouse ||
-        a.followMovedWindow != b.followMovedWindow || a.areas != b.areas || a.areaOsd != b.areaOsd || a.c1 != b.c1 || a.c2 != b.c2 || a.borderAlpha != b.borderAlpha || a.terminal != b.terminal || a.borderStyle != b.borderStyle)
+        a.followMovedWindow != b.followMovedWindow || a.areas != b.areas || a.areaOsd != b.areaOsd || a.c1 != b.c1 || a.c2 != b.c2 || a.borderAlpha != b.borderAlpha || a.terminal != b.terminal || a.borderStyle != b.borderStyle || a.autoUpdate != b.autoUpdate)
         return true;
     for (int i = 0; i < kNumBinds; i++) if (gSS->binds[i].first != gBinds[i].mods || gSS->binds[i].second != gBinds[i].vk) return true;
     return false;
@@ -2258,9 +2277,9 @@ enum Kind { K_NAV = 1, K_TOGGLE, K_SLIDER, K_EDIT, K_PRESET, K_SWATCH, K_BIND, K
             K_CARD = 50, K_HEAD, K_LABEL, K_PREVIEW, K_LOGO };
 struct Item { int k; RECT r; int id = 0, sub = 0; std::wstring t, d; bool scroll = false; bool off = false; };
 static std::vector<Item> gIt;
-enum { T_ANIM = 1, T_FFM, T_WARP, T_FOLLOW, T_BORDER, T_AUTO, T_AREAS, T_OSD };
+enum { T_ANIM = 1, T_FFM, T_WARP, T_FOLLOW, T_BORDER, T_AUTO, T_AREAS, T_OSD, T_AUTOUPD };
 enum { S_GAP = 1, S_ANIM, S_BPX, S_BMS, S_ALPHA };
-enum { B_SAVE = 1, B_CANCEL, B_INI, B_LOG, B_FOLDER, B_RESETALL };
+enum { B_SAVE = 1, B_CANCEL, B_INI, B_LOG, B_FOLDER, B_RESETALL, B_UPDATE };
 static int gPage = 0, gHot = 0, gPress = 0, gFocusUid = 0, gDragUid = 0, gContentH = 0;
 static bool gKbFocus = false, gAuto = false, gEditFocus = false;
 static float gScroll = 0, gScrollTo = 0;
@@ -2280,7 +2299,7 @@ static int Uid(const Item& i) { return i.k < K_CARD ? (i.k << 20) | (i.id << 8) 
 static bool* TogRef(int id) {
     Config& c = gSS->c;
     switch (id) { case T_ANIM: return &c.anim; case T_FFM: return &c.focusFollowsMouse; case T_WARP: return &c.warpCursor;
-    case T_FOLLOW: return &c.followMovedWindow; case T_AREAS: return &c.areas; case T_OSD: return &c.areaOsd; case T_BORDER: return &c.borderOn; case T_AUTO: return &gAuto; }
+    case T_FOLLOW: return &c.followMovedWindow; case T_AREAS: return &c.areas; case T_OSD: return &c.areaOsd; case T_BORDER: return &c.borderOn; case T_AUTO: return &gAuto; case T_AUTOUPD: return &c.autoUpdate; }
     return nullptr;
 }
 struct SlDef { int* v; int mn, mx, step; };
@@ -2429,6 +2448,15 @@ static void Build() {
     }
     case 3: {
         { Item it{ K_LOGO, { x0, y, x1, y + D(104) } }; push(it); y += D(104) + D(4); }
+        head(L"Atualizações");
+        toggle(card(rowD, L"Atualizar automaticamente", L"Instala as versões novas sozinho, sem perguntar. Desligado: o ícone mostra um ponto quando há uma."), T_AUTOUPD);
+        {
+            std::wstring nv(gUpdAvailVer.begin(), gUpdAvailVer.end()), v = VERSION;
+            std::wstring t, d;
+            t = nv.empty() ? L"Versão " + v : L"Há uma versão nova: " + nv;
+            d = nv.empty() ? L"Procura no repositório se há uma versão mais recente." : L"Tens a " + v + L". O Mosaico fecha, compila e volta a abrir sozinho.";
+            button(card(rowD, t.c_str(), d.c_str()), B_UPDATE, nv.empty() ? L"Procurar" : L"Atualizar");
+        }
         head(L"Ficheiros");
         button(card(rowD, L"Configuração", gIni.c_str()), B_INI, L"Abrir");
         button(card(rowD, L"Registo (log)", gLog.c_str()), B_LOG, L"Abrir");
@@ -2768,6 +2796,10 @@ static void Activate(Item it) {
         case B_INI: ShellExecuteW(nullptr, L"open", L"notepad.exe", gIni.c_str(), nullptr, SW_SHOWNORMAL); break;
         case B_LOG: ShellExecuteW(nullptr, L"open", L"notepad.exe", gLog.c_str(), nullptr, SW_SHOWNORMAL); break;
         case B_FOLDER: ShellExecuteW(nullptr, L"open", gDir.c_str(), nullptr, nullptr, SW_SHOWNORMAL); break;
+        case B_UPDATE:
+            if (!gUpdAvailVer.empty()) StartUpdate(gUpdAvailPath, gUpdAvailVer, gUpdAvailRepo, false);
+            else { SetStatus(L"A procurar atualizações..."); CheckUpdates(true); }
+            break;
         case B_RESETALL: {
             Config d; d.floatClasses = cfg.floatClasses; d.floatExes = cfg.floatExes; d.ignoreExes = cfg.ignoreExes; gSS->c = d;
             for (int i = 0; i < kNumBinds; i++) { UINT m, v; ParseCombo(gBinds[i].def, m, v); gSS->binds[i] = { m, v }; }
@@ -2965,6 +2997,7 @@ static LRESULT CALLBACK SettingsProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         break;
     }
     case WM_APP + 21: gAuto = wp != 0; Refresh(); return 0;
+    case WM_APP + 22: Refresh(); return 0; // estado das atualizações mudou
     case WM_CLOSE: DestroyWindow(h); return 0;
     case WM_DESTROY:
         RemoveWindow(h);
@@ -3302,7 +3335,7 @@ static void LauncherToggle() {
 
 // ---------------------------------------------------------------- ícone
 // 4 quadrados arredondados (2x2), só o contorno, com o gradiente da borda; cinzento em pausa
-static HICON MakeIcon(int s, bool paused = false) {
+static HICON MakeIcon(int s, bool paused, bool badge, float angle) {
     BITMAPV5HEADER bi{}; bi.bV5Size = sizeof bi; bi.bV5Width = s; bi.bV5Height = -s; bi.bV5Planes = 1; bi.bV5BitCount = 32;
     bi.bV5Compression = BI_BITFIELDS; bi.bV5RedMask = 0xff0000; bi.bV5GreenMask = 0xff00; bi.bV5BlueMask = 0xff; bi.bV5AlphaMask = 0xff000000;
     void* bits; HDC dc = GetDC(nullptr);
@@ -3316,8 +3349,18 @@ static HICON MakeIcon(int s, bool paused = false) {
     int r1 = (cfg.c1 >> 16) & 255, g1 = (cfg.c1 >> 8) & 255, b1 = cfg.c1 & 255;
     int r2 = (cfg.c2 >> 16) & 255, g2 = (cfg.c2 >> 8) & 255, b2 = cfg.c2 & 255;
     if (paused) { r1 = g1 = b1 = 160; r2 = g2 = b2 = 120; }
+    float ca = cosf(angle * 3.14159265f / 180), sa = sinf(angle * 3.14159265f / 180), c0 = s / 2.f;
+    float br = s * 0.21f, bx = s - br - .5f, by = br + .5f; // ponto de "versão nova" no canto de cima à direita
     for (int y = 0; y < s; y++) for (int x = 0; x < s; x++) {
-        float fx = x + .5f, fy = y + .5f, a = 0;
+        if (badge) {
+            float d = sqrtf((x + .5f - bx) * (x + .5f - bx) + (y + .5f - by) * (y + .5f - by));
+            float ab = std::min(1.f, std::max(0.f, br + .5f - d));
+            if (ab > 0) { px[y * s + x] = ((uint32_t)(ab * 255 + .5f) << 24) | 0xff << 16 | 0x95 << 8 | 0x00; continue; }
+            if (d < br + 1.6f) { px[y * s + x] = 0; continue; } // folga transparente à volta do ponto
+        }
+        // rodar: lê o desenho no ponto rodado à volta do centro
+        float qx = x + .5f - c0, qy = y + .5f - c0;
+        float fx = c0 + qx * ca + qy * sa, fy = c0 - qx * sa + qy * ca, a = 0;
         for (int i = 0; i < 4; i++) {
             float ox = m + (i & 1) * (ts + g), oy = m + (i >> 1) * (ts + g);
             float hx = ts / 2, cx = ox + hx, cy = oy + hx;
@@ -3336,7 +3379,9 @@ static HICON MakeIcon(int s, bool paused = false) {
 }
 static void RefreshIcons() { // as cores podem ter mudado
     HICON a = gIcon, b = gIconPaused; int s = GetSystemMetrics(SM_CXSMICON);
-    gIcon = MakeIcon(s); gIconPaused = MakeIcon(s, true); UpdateTray();
+    HICON c = gIconBadge;
+    gIcon = MakeIcon(s); gIconPaused = MakeIcon(s, true); gIconBadge = MakeIcon(s, false, true); UpdateTray();
+    if (c) DestroyIcon(c);
     if (gSettings) { SendMessageW(gSettings, WM_SETICON, ICON_SMALL, (LPARAM)gIcon); SetClassLongPtrW(gSettings, GCLP_HICON, (LONG_PTR)gIcon); }
     if (a) DestroyIcon(a);
     if (b) DestroyIcon(b);
@@ -3437,7 +3482,7 @@ static void CheckUpdates(bool manual = true) {
     HANDLE t = CreateThread(nullptr, 0, UpdFetchThread, manual ? (LPVOID)1 : nullptr, 0, nullptr);
     if (t) CloseHandle(t); else PostMessageW(gMsgWnd, WM_APP_UPDCHECKED, manual, 0);
 }
-static void StartUpdate(const std::wstring& best, const std::string& bestVer, bool fromRepo);
+static void StartUpdate(const std::wstring& best, const std::string& bestVer, bool fromRepo, bool ask);
 static void UpdatesChecked(bool manual, bool repoOk) {
     gUpdChecking = false;
     std::string cur8; { char c[32]; WideCharToMultiByte(CP_UTF8, 0, VERSION, -1, c, sizeof c, nullptr, nullptr); cur8 = c; }
@@ -3458,13 +3503,19 @@ static void UpdatesChecked(bool manual, bool repoOk) {
         FindClose(fh);
     }
     if (best.empty() || !(ParseVer(cur8) < ParseVer(bestVer))) {
+        if (!gUpdAvailVer.empty()) { gUpdAvailVer.clear(); UpdateTray(); }
         if (manual)
             MessageBoxW(nullptr, (L"Já tens a versão mais recente (" + std::wstring(VERSION) + L")." +
                         (repoOk ? L"" : L"\n\nNão consegui ligar ao repositório; só vi as Transferências.")).c_str(),
                         L"Mosaico", MB_ICONINFORMATION | MB_SETFOREGROUND | MB_TOPMOST);
         return;
     }
-    if (!manual) { // verificação automática: avisa uma vez por versão; clicar no aviso atualiza
+    bool isNew = gUpdAvailVer != bestVer;
+    gUpdAvailVer = bestVer; gUpdAvailPath = best; gUpdAvailRepo = fromRepo; UpdateTray(); // ponto no ícone
+    if (gSettings) PostMessageW(gSettings, WM_APP + 22, 0, 0);
+    if (!manual) { // verificação automática: instala sozinho só com a opção ligada; senão avisa uma vez por versão
+        if (cfg.autoUpdate) { Log(L"atualizações: %S disponível, a instalar sozinho", bestVer.c_str()); StartUpdate(best, bestVer, fromRepo, false); return; }
+        (void)isNew;
         if (gUpdNotified == bestVer) return;
         gUpdNotified = bestVer; std::wstring nv(bestVer.begin(), bestVer.end());
         TrayBalloon(L"Mosaico: versão nova", (L"Há a versão " + nv + L" (tens a " + VERSION + L"). Clica aqui para atualizar.").c_str(), NIIF_INFO);
@@ -3472,7 +3523,7 @@ static void UpdatesChecked(bool manual, bool repoOk) {
     }
     StartUpdate(best, bestVer, fromRepo);
 }
-static void StartUpdate(const std::wstring& best, const std::string& bestVer, bool fromRepo) {
+static void StartUpdate(const std::wstring& best, const std::string& bestVer, bool fromRepo, bool ask) {
     Log(L"atualizações: nova %S em %s", bestVer.c_str(), best.c_str());
     wchar_t exe[MAX_PATH]; GetModuleFileNameW(nullptr, exe, MAX_PATH);
     std::wstring ps1 = exe; ps1 = ps1.substr(0, ps1.find_last_of(L"\\/") + 1) + L"atualizar.ps1";
@@ -3481,7 +3532,7 @@ static void StartUpdate(const std::wstring& best, const std::string& bestVer, bo
         MessageBoxW(nullptr, (L"Há uma versão nova (" + nv + (fromRepo ? L") no repositório" : L") em Transferências") + L", mas não encontrei o atualizar.ps1 em\n" + ps1).c_str(), L"Mosaico", MB_ICONWARNING | MB_SETFOREGROUND | MB_TOPMOST);
         return;
     }
-    if (MessageBoxW(nullptr, (L"Há uma versão nova do Mosaico: " + nv + L" (tens a " + VERSION + L"), " + (fromRepo ? L"no repositório" : L"nas Transferências") + L".\n\nAtualizar agora? O Mosaico fecha, compila e volta a abrir sozinho.").c_str(),
+    if (ask && MessageBoxW(nullptr, (L"Há uma versão nova do Mosaico: " + nv + L" (tens a " + VERSION + L"), " + (fromRepo ? L"no repositório" : L"nas Transferências") + L".\n\nAtualizar agora? O Mosaico fecha, compila e volta a abrir sozinho.").c_str(),
                     L"Mosaico", MB_YESNO | MB_ICONQUESTION | MB_SETFOREGROUND | MB_TOPMOST) != IDYES) return;
     std::wstring args = L"-NoProfile -ExecutionPolicy Bypass -File \"" + ps1 + L"\" -Fonte \"" + best + L"\"";
     Log(L"atualizações: a correr %s %s", ps1.c_str(), args.c_str());
@@ -3492,12 +3543,17 @@ static void StartUpdate(const std::wstring& best, const std::string& bestVer, bo
     }
     gUpdProc = se.hProcess; gUpdVer = nv; gUpdating = true; gUpdPulse = 0; UpdateTray();
     TrayBalloon(L"Mosaico", (L"A compilar a versão " + nv + L"... O Mosaico reinicia sozinho quando acabar.").c_str(), NIIF_INFO);
-    SetTimer(gMsgWnd, TIMER_UPDATE, 500, nullptr);
+    SetTimer(gMsgWnd, TIMER_UPDATE, 50, nullptr);
 }
 static void TrayMenu() {
     HMENU m = CreatePopupMenu();
     AppendMenuW(m, MF_STRING | MF_GRAYED, 0, gPaused ? L"Mosaico " VERSION L" (em pausa)" : L"Mosaico " VERSION);
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    if (!gUpdAvailVer.empty() && !gUpdating) {
+        std::wstring nv(gUpdAvailVer.begin(), gUpdAvailVer.end());
+        AppendMenuW(m, MF_STRING, 12, (L"Atualizar para a versão " + nv + L"...").c_str());
+        AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    }
     AppendMenuW(m, MF_STRING | MF_DEFAULT, 10, L"Configurações...");
     AppendMenuW(m, MF_STRING, 1, gPaused ? L"Retomar\tWin+Shift+Espaço" : L"Pausar\tWin+Shift+Espaço");
     AppendMenuW(m, MF_STRING, 2, L"Reorganizar todas as janelas");
@@ -3515,6 +3571,7 @@ static void TrayMenu() {
     switch (c) {
     case 10: OpenSettings(); break;
     case 11: CheckUpdates(true); break;
+    case 12: if (!gUpdAvailVer.empty()) StartUpdate(gUpdAvailPath, gUpdAvailVer, gUpdAvailRepo, false); break;
     case 1: SetPaused(!gPaused); break;
     case 2: Relayout(); break;
     case 3: ShellExecuteW(nullptr, L"open", L"notepad.exe", gIni.c_str(), nullptr, SW_SHOWNORMAL); break;
@@ -3651,6 +3708,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmd, int) {
     DwmSetWindowAttribute(gBorder, DWMWA_EXCLUDED_FROM_PEEK, &t, sizeof t);
 
     gIcon = MakeIcon(GetSystemMetrics(SM_CXSMICON)); gIconPaused = MakeIcon(GetSystemMetrics(SM_CXSMICON), true);
+    gIconBadge = MakeIcon(GetSystemMetrics(SM_CXSMICON), false, true);
     gTaskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
     AddTray();
 
