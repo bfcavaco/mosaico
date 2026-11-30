@@ -59,7 +59,7 @@
 #include <vector>
 
 #define APP_NAME L"Mosaico"
-#define VERSION L"0.7.6"
+#define VERSION L"0.7.7"
 
 // ---------------------------------------------------------------- constantes
 static const UINT WM_APP_ACTION = WM_APP + 1;
@@ -847,12 +847,20 @@ static Mon* FocusMon() {
 }
 // ownMonitor: janelas que já existiam (arranque, restaurar) ficam no monitor onde estão;
 // janelas novas vão para o monitor com foco (onde está o rato), como no Hyprland
+// Sessão anterior (o Mosaico reiniciou, ex.: atualização): em que monitor e área estava cada janela,
+// e a ordem no mosaico. Ao sair, as janelas das outras áreas são mostradas (para nada ficar perdido se o
+// Mosaico não voltar); ao arrancar voltam para a área delas em vez de irem todas para a área ativa.
+struct SessWin { std::wstring mon; int area; int order; };
+static std::map<HWND, SessWin> gSess;
 static void AddWindow(HWND h, bool ownMonitor) {
     if (gWins.count(h)) return;
     Win w; w.desk = DeskOf(h); w.floating = ShouldFloat(h);
+    auto sv = gSess.find(h);
+    Mon* sm = sv != gSess.end() ? MonByName(sv->second.mon) : nullptr;
     if (!w.floating) {
         Mon* m = ownMonitor ? MonOfWindow(h) : FocusMon(); if (!m) m = MonOfWindow(h);
-        Ws* ws = GetWs(m->name, w.desk);
+        if (sm) m = sm;
+        Ws* ws = sm ? GetWsA(m->name, w.desk, sv->second.area) : GetWs(m->name, w.desk);
         ws->full = nullptr;
         HWND fg = GetForegroundWindow();
         HWND target = (fg != h && FindLeaf(ws->root, fg)) ? fg : ws->last;
@@ -864,7 +872,7 @@ static void AddWindow(HWND h, bool ownMonitor) {
         SetTimer(gMsgWnd, TIMER_REAPPLY1, 120, nullptr);
         SetTimer(gMsgWnd, TIMER_REAPPLY2, 450, nullptr);
     } else {
-        Mon* m = MonOfWindow(h); if (m) { w.fmon = m->name; w.area = AreaOf(m->name); }
+        Mon* m = sm ? sm : MonOfWindow(h); if (m) { w.fmon = m->name; w.area = sm ? sv->second.area : AreaOf(m->name); }
         gWins[h] = w;
         Log(L"+ %p %s [%s] a flutuar", h, ClassOf(h).c_str(), ExeOf(h).c_str());
     }
@@ -1575,7 +1583,9 @@ static bool CloakView(HWND h, bool cloak) {
     }
     return false;
 }
+static void SaveSession();
 static void SaveHidden() {
+    SaveSession(); // (se o Mosaico for terminado à força, a sessão fica guardada na mesma)
     std::wstring f = gDir + L"\\ocultas.txt";
     if (gHidden.empty()) { DeleteFileW(f.c_str()); return; }
     FILE* fp = _wfsopen(f.c_str(), L"w", _SH_DENYNO); if (!fp) return;
@@ -1595,6 +1605,65 @@ static void RecoverHidden() { // arranque: o Mosaico anterior não terminou bem 
     }
     fclose(fp); DeleteFileW(f.c_str());
     Log(L"áreas: %d janelas recuperadas da sessão anterior", n);
+}
+static void SaveSession() {
+    std::wstring f = gDir + L"\\sessao.txt";
+    FILE* fp = _wfsopen(f.c_str(), L"w", _SH_DENYNO); if (!fp) return;
+    for (auto& kv : gArea) fwprintf(fp, L"A\t%s\t%d\n", kv.first.c_str(), kv.second);
+    for (auto& kv : gWs) {
+        std::vector<Node*> ls; Leaves(kv.second->root, ls);
+        for (size_t i = 0; i < ls.size(); i++)
+            fwprintf(fp, L"W\t%llx\t%s\t%d\t%d\n", (unsigned long long)(uintptr_t)ls[i]->hwnd, kv.second->mon.c_str(), kv.second->area, (int)i);
+    }
+    for (auto& kv : gWins) if (kv.second.floating && !kv.second.fmon.empty())
+        fwprintf(fp, L"W\t%llx\t%s\t%d\t%d\n", (unsigned long long)(uintptr_t)kv.first, kv.second.fmon.c_str(), kv.second.area, -1);
+    fclose(fp);
+}
+static void LoadSession() { // arranque: só uma sessão recente (reinício por atualização), não a de ontem
+    std::wstring f = gDir + L"\\sessao.txt";
+    WIN32_FILE_ATTRIBUTE_DATA fa{};
+    if (!GetFileAttributesExW(f.c_str(), GetFileExInfoStandard, &fa)) return;
+    FILETIME now; GetSystemTimeAsFileTime(&now);
+    ULONGLONG t0 = ((ULONGLONG)fa.ftLastWriteTime.dwHighDateTime << 32) | fa.ftLastWriteTime.dwLowDateTime;
+    ULONGLONG t1 = ((ULONGLONG)now.dwHighDateTime << 32) | now.dwLowDateTime;
+    bool recent = t1 > t0 && (t1 - t0) < 15ULL * 60 * 10000000ULL;
+    FILE* fp = recent ? _wfsopen(f.c_str(), L"r", _SH_DENYNO) : nullptr;
+    int n = 0;
+    if (fp) {
+        wchar_t line[1024];
+        while (fgetws(line, 1024, fp)) {
+            std::vector<std::wstring> p; std::wstring cur;
+            for (wchar_t* c = line; *c && *c != L'\n' && *c != L'\r'; c++) { if (*c == L'\t') { p.push_back(cur); cur.clear(); } else cur += *c; }
+            p.push_back(cur);
+            if (p[0] == L"A" && p.size() >= 3) gArea[p[1]] = std::max(1, std::min(9, _wtoi(p[2].c_str())));
+            else if (p[0] == L"W" && p.size() >= 5) {
+                HWND h = (HWND)(uintptr_t)wcstoull(p[1].c_str(), nullptr, 16);
+                if (IsWindow(h)) { gSess[h] = SessWin{ p[2], std::max(1, std::min(9, _wtoi(p[3].c_str()))), _wtoi(p[4].c_str()) }; n++; }
+            }
+        }
+        fclose(fp);
+    }
+    DeleteFileW(f.c_str());
+    if (n) Log(L"áreas: %d janelas da sessão anterior voltam para a área e lugar delas", n);
+}
+// Depois de as janelas entrarem (Reconcile), refaz cada mosaico pela ordem que tinha antes de reiniciar
+static void RestoreSessionOrder() {
+    if (gSess.empty()) return;
+    for (auto& kv : gWs) {
+        Ws* ws = kv.second; std::vector<Node*> ls; Leaves(ws->root, ls);
+        bool any = false; for (Node* n : ls) if (gSess.count(n->hwnd)) any = true;
+        if (!any || ls.size() < 2) continue;
+        std::vector<HWND> hs; for (Node* n : ls) hs.push_back(n->hwnd);
+        std::stable_sort(hs.begin(), hs.end(), [](HWND a, HWND b) {
+            auto ia = gSess.find(a), ib = gSess.find(b);
+            int oa = ia == gSess.end() ? 1 << 20 : ia->second.order, ob = ib == gSess.end() ? 1 << 20 : ib->second.order;
+            return oa < ob;
+        });
+        for (HWND h : hs) RemoveLeaf(ws, h);
+        HWND prev = nullptr;
+        for (HWND h : hs) { InsertLeaf(ws, h, prev); prev = h; }
+    }
+    gSess.clear();
 }
 static void HideWin(HWND h) {
     if (gHidden.count(h) || !IsWindow(h)) return;
@@ -3572,6 +3641,7 @@ static void StartUpdate(const std::wstring& best, const std::string& bestVer, bo
     }
     if (ask && MessageBoxW(nullptr, (L"Há uma versão nova do Mosaico: " + nv + L" (tens a " + VERSION + L"), " + (fromRepo ? L"no repositório" : L"nas Transferências") + L".\n\nAtualizar agora? O Mosaico fecha, compila e volta a abrir sozinho.").c_str(),
                     L"Mosaico", MB_YESNO | MB_ICONQUESTION | MB_SETFOREGROUND | MB_TOPMOST) != IDYES) return;
+    SaveSession(); // a atualização reinicia o Mosaico: cada janela volta para a sua área
     std::wstring args = L"-NoProfile -ExecutionPolicy Bypass -File \"" + ps1 + L"\" -Fonte \"" + best + L"\"";
     Log(L"atualizações: a correr %s %s", ps1.c_str(), args.c_str());
     SHELLEXECUTEINFOW se{}; se.cbSize = sizeof se; se.fMask = SEE_MASK_NOCLOSEPROCESS; se.lpVerb = L"open";
@@ -3759,9 +3829,11 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmd, int) {
     gEvHook2 = SetWinEventHook(EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MINIMIZEEND, nullptr, WinEvt, 0, 0, fl);
     gEvHook3 = SetWinEventHook(EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, nullptr, WinEvt, 0, 0, fl);
     HWINEVENTHOOK hc = SetWinEventHook(EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED, nullptr, WinEvt, 0, 0, fl);
+    LoadSession();
     RecoverHidden();
     SetUnhandledExceptionFilter(CrashFilter);
     Reconcile();
+    if (!gSess.empty()) { RestoreSessionOrder(); ApplyAreas(); LayoutAll(false); }
     OnForeground(GetForegroundWindow());
     SetTimer(gMsgWnd, TIMER_SAFETY, 2000, nullptr);
     SetTimer(gMsgWnd, TIMER_REINDEX, 10 * 60 * 1000, nullptr);
@@ -3806,6 +3878,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmd, int) {
             MsgWaitForMultipleObjectsEx(0, nullptr, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
         }
     }
+    SaveSession(); // antes de mostrar as janelas das outras áreas: ao voltar, cada uma volta para a sua
     UnhideAll();
     Shell_NotifyIconW(NIM_DELETE, &gNid);
     if (gKbThreadId) PostThreadMessageW(gKbThreadId, WM_QUIT, 0, 0);
