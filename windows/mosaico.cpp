@@ -61,7 +61,7 @@
 #include <vector>
 
 #define APP_NAME L"Mosaico"
-#define VERSION L"0.8.0"
+#define VERSION L"0.8.1"
 
 // ---------------------------------------------------------------- constantes
 static const UINT WM_APP_ACTION = WM_APP + 1;
@@ -1348,8 +1348,10 @@ static void UpdateTick() { // enquanto o atualizar.ps1 corre; se terminar e nós
     static int grace = 0;
     if (!gUpdating) { KillTimer(gMsgWnd, TIMER_UPDATE); return; }
     gUpdPulse++;
-    { // ícone a rodar (~1 volta por 2 s, como no Mac)
-        gSpinAngle -= 9; HICON old = gIconSpin;
+    { // ícone a rodar (1 volta por 2 s, como no Mac): o ângulo vem do relógio, não do número de passos,
+      // para a rotação ser regular mesmo quando o temporizador do Windows atrasa (a compilação ocupa o PC)
+        static double t0 = 0; if (gUpdPulse == 1) t0 = Now();
+        gSpinAngle = (float)(-fmod((Now() - t0) * 180.0, 360.0)); HICON old = gIconSpin;
         gIconSpin = MakeIcon(GetSystemMetrics(SM_CXSMICON), false, false, gSpinAngle); UpdateTray();
         if (old) DestroyIcon(old);
     }
@@ -1357,7 +1359,7 @@ static void UpdateTick() { // enquanto o atualizar.ps1 corre; se terminar e nós
         DWORD code = 0; GetExitCodeProcess(gUpdProc, &code); CloseHandle(gUpdProc); gUpdProc = nullptr; grace = 0;
         Log(L"atualizações: script terminou (código %lu)", code);
     }
-    if (gUpdProc || ++grace < 200) return; // (10 s a 50 ms) em sucesso o script termina-nos antes disto
+    if (gUpdProc || ++grace < 330) return; // (10 s a 30 ms) em sucesso o script termina-nos antes disto
     grace = 0;
     gUpdating = false; KillTimer(gMsgWnd, TIMER_UPDATE); UpdateTray();
     Log(L"atualizações: falhou, continua a %s", VERSION);
@@ -3713,7 +3715,7 @@ static void StartUpdate(const std::wstring& best, const std::string& bestVer, bo
     }
     gUpdProc = se.hProcess; gUpdVer = nv; gUpdating = true; gUpdPulse = 0; UpdateTray();
     TrayBalloon(L"Mosaico", (L"A compilar a versão " + nv + L"... O Mosaico reinicia sozinho quando acabar.").c_str(), NIIF_INFO);
-    SetTimer(gMsgWnd, TIMER_UPDATE, 50, nullptr);
+    SetTimer(gMsgWnd, TIMER_UPDATE, 30, nullptr);
 }
 static DWORD gTrayMenuClosed; // quando o menu do ícone fechou (para não reabrir com o clique que o fechou)
 static bool CursorOnTrayIcon() {
