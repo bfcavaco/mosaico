@@ -61,7 +61,7 @@
 #include <vector>
 
 #define APP_NAME L"Mosaico"
-#define VERSION L"0.8.1"
+#define VERSION L"0.8.2"
 
 // ---------------------------------------------------------------- constantes
 static const UINT WM_APP_ACTION = WM_APP + 1;
@@ -2526,7 +2526,7 @@ static void Build() {
     auto reserve = [&](int xLeft) { if (lastCard >= 0) gIt[lastCard].sub = xLeft; }; // até onde pode ir o texto do cartão
     bool firstHead = true;
     auto head = [&](const wchar_t* t) { y += firstHead ? 0 : D(22); firstHead = false; Item it{ K_HEAD, { x0 + D(2), y, x1, y + D(22) } }; it.t = t; push(it); y += D(30); };
-    // os controlos ficam à esquerda do botão de repor (que só se vê quando a linha difere da origem)
+    // os controlos ficam à esquerda do botão de repor (sempre visível; apagado quando a linha já está na origem)
     auto right = [&](RECT c, int w, int h) { int cy = (c.top + c.bottom) / 2; return RECT{ c.right - D(52) - w, cy - h / 2, c.right - D(52), cy + h / 2 }; };
     auto resetBtn = [&](RECT c, int rid) {
         int bs = D(30), cy = (c.top + c.bottom) / 2;
@@ -2825,6 +2825,11 @@ static void Paint(HDC dc) {
             break;
         }
         case K_RESET: case K_BINDBTN: { // botão com o ícone ao centro (repor / remover atalho)
+            if (it.off && (it.k == K_RESET || it.sub == 1)) { // já está no valor de origem: o botão vê-se, apagado e sem reagir
+                RR(x, y, w, h, DF(5), gP.bg); RR(x, y, w, h, DF(5), gP.ctrlStroke, .6f, DF(1));
+                Txt(L"\ue777", it.r, gFIcon, gP.dim, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                break;
+            }
             if (it.off) break;
             // rato por cima: o fundo passa às cores de destaque (como o Guardar de antes); ao carregar escurece
             if (hot) { Grad g = AccentGrad(x, y, w, h); RR(x, y, w, h, DF(5), 0, 1, 0, &g); if (press) RR(x, y, w, h, DF(5), 0x000000, .15f); }
