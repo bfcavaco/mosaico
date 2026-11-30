@@ -59,7 +59,7 @@
 #include <vector>
 
 #define APP_NAME L"Mosaico"
-#define VERSION L"0.7.1"
+#define VERSION L"0.7.2"
 
 // ---------------------------------------------------------------- constantes
 static const UINT WM_APP_ACTION = WM_APP + 1;
@@ -2254,7 +2254,7 @@ static void Txt(const std::wstring& s, RECT r, HFONT f, uint32_t col, UINT fmt =
 static int TxtW(const std::wstring& s, HFONT f) { SelectObject(gCv, f); SIZE z{}; GetTextExtentPoint32W(gCv, s.c_str(), (int)s.size(), &z); return z.cx; }
 
 // ---- elementos do ecrã (refeitos a cada mudança; servem para pintar e para saber onde se clicou)
-enum Kind { K_NAV = 1, K_TOGGLE, K_SLIDER, K_EDIT, K_PRESET, K_SWATCH, K_BIND, K_BINDBTN, K_BUTTON, K_SCROLL, K_SEG,
+enum Kind { K_NAV = 1, K_TOGGLE, K_SLIDER, K_EDIT, K_PRESET, K_SWATCH, K_BIND, K_BINDBTN, K_BUTTON, K_SCROLL, K_SEG, K_RESET,
             K_CARD = 50, K_HEAD, K_LABEL, K_PREVIEW, K_LOGO };
 struct Item { int k; RECT r; int id = 0, sub = 0; std::wstring t, d; bool scroll = false; bool off = false; };
 static std::vector<Item> gIt;
@@ -2290,6 +2290,30 @@ static SlDef SlRef(int id) {
     case S_BPX: return { &c.border, 1, 10, 1 }; case S_BMS: return { &c.borderMs, 30, 600, 10 }; case S_ALPHA: return { &c.borderAlpha, 40, 255, 5 }; }
     return { nullptr, 0, 1, 1 };
 }
+// Botão de repor em cada linha: 100+T_x (interruptores), 200+S_x (deslizadores) e os seguintes
+enum { R_TERM = 1, R_BSTYLE, R_COLORS };
+template <class T> static T& SameField(Config& d, T* inCur) { return *(T*)((char*)&d + ((char*)inCur - (char*)&gSS->c)); }
+static bool ResetChanged(int rid) {
+    Config d; Config& c = gSS->c;
+    if (rid >= 200) { int* v = SlRef(rid - 200).v; return v && *v != SameField(d, v); }
+    if (rid >= 100) { bool* b = TogRef(rid - 100); return b && rid - 100 != T_AUTO && *b != SameField(d, b); }
+    switch (rid) {
+    case R_TERM: return c.terminal != d.terminal;
+    case R_BSTYLE: return c.borderStyle != d.borderStyle;
+    case R_COLORS: return c.c1 != d.c1 || c.c2 != d.c2;
+    }
+    return false;
+}
+static void ResetDo(int rid) {
+    Config d; Config& c = gSS->c;
+    if (rid >= 200) { if (int* v = SlRef(rid - 200).v) *v = SameField(d, v); return; }
+    if (rid >= 100) { if (bool* b = TogRef(rid - 100)) if (rid - 100 != T_AUTO) *b = SameField(d, b); return; }
+    switch (rid) {
+    case R_TERM: c.terminal = d.terminal; SetWindowTextW(gEdit, c.terminal.c_str()); break;
+    case R_BSTYLE: c.borderStyle = d.borderStyle; break;
+    case R_COLORS: c.c1 = d.c1; c.c2 = d.c2; break;
+    }
+}
 static std::wstring SlText(int id) {
     SlDef s = SlRef(id); if (!s.v) return L"";
     if (id == S_ALPHA) return std::to_wstring((*s.v * 100 + 127) / 255) + L" %";
@@ -2309,9 +2333,8 @@ static void Build() {
     int navW = D(240), bar = D(68);
     for (int i = 0; i < 4; i++) { Item it{ K_NAV, { D(8), D(80) + i * D(40), navW - D(8), D(80) + i * D(40) + D(36) }, i }; it.t = kPages[i]; gIt.push_back(it); }
     int bw = D(120), bh = D(32), by = H - bar + (bar - bh) / 2;
-    bool dirty = SettingsDirty();
-    { Item it{ K_BUTTON, { W - D(24) - bw, by, W - D(24), by + bh }, B_SAVE }; it.t = L"Guardar"; it.off = !dirty; gIt.push_back(it); }
-    { Item it{ K_BUTTON, { W - D(32) - 2 * bw, by, W - D(32) - bw, by + bh }, B_CANCEL }; it.t = dirty ? L"Descartar" : L"Fechar"; gIt.push_back(it); }
+    // sem botão Guardar: cada alteração aplica-se sozinha (ApplySoon)
+    { Item it{ K_BUTTON, { W - D(24) - bw, by, W - D(24), by + bh }, B_CANCEL }; it.t = L"Fechar"; gIt.push_back(it); }
 
     int x0 = navW + D(12), x1 = W - D(28);
     gContentClip = RECT{ navW, D(76), W, H - bar };
@@ -2322,9 +2345,14 @@ static void Build() {
     auto reserve = [&](int xLeft) { if (lastCard >= 0) gIt[lastCard].sub = xLeft; }; // até onde pode ir o texto do cartão
     bool firstHead = true;
     auto head = [&](const wchar_t* t) { y += firstHead ? 0 : D(22); firstHead = false; Item it{ K_HEAD, { x0 + D(2), y, x1, y + D(22) } }; it.t = t; push(it); y += D(30); };
-    auto right = [&](RECT c, int w, int h) { int cy = (c.top + c.bottom) / 2; return RECT{ c.right - D(18) - w, cy - h / 2, c.right - D(18), cy + h / 2 }; };
-    auto toggle = [&](RECT c, int id, bool off = false) { Item it{ K_TOGGLE, right(c, D(40), D(20)), id }; it.off = off; push(it); reserve(it.r.left - D(124)); };
-    auto slider = [&](RECT c, int id, bool off = false) { Item it{ K_SLIDER, right(c, D(200), D(28)), id }; it.off = off; push(it); reserve(it.r.left - D(104)); };
+    // os controlos ficam à esquerda do botão de repor (que só se vê quando a linha difere da origem)
+    auto right = [&](RECT c, int w, int h) { int cy = (c.top + c.bottom) / 2; return RECT{ c.right - D(52) - w, cy - h / 2, c.right - D(52), cy + h / 2 }; };
+    auto resetBtn = [&](RECT c, int rid) {
+        int bs = D(30), cy = (c.top + c.bottom) / 2;
+        Item it{ K_RESET, { c.right - D(14) - bs, cy - bs / 2, c.right - D(14), cy + bs / 2 }, rid }; it.off = !ResetChanged(rid); push(it);
+    };
+    auto toggle = [&](RECT c, int id, bool off = false) { Item it{ K_TOGGLE, right(c, D(40), D(20)), id }; it.off = off; push(it); reserve(it.r.left - D(124)); if (id != T_AUTO) resetBtn(c, 100 + id); };
+    auto slider = [&](RECT c, int id, bool off = false) { Item it{ K_SLIDER, right(c, D(200), D(28)), id }; it.off = off; push(it); reserve(it.r.left - D(104)); resetBtn(c, 200 + id); };
     auto button = [&](RECT c, int id, const wchar_t* t) { Item it{ K_BUTTON, right(c, D(120), D(32)), id }; it.t = t; push(it); reserve(it.r.left - D(16)); };
     int rowD = D(70), row = D(54);
     switch (gPage) {
@@ -2341,7 +2369,7 @@ static void Build() {
         toggle(card(rowD, L"Mostrar a área ao trocar", L"O número da área aparece por instantes no centro do monitor."), T_OSD);
         toggle(card(rowD, L"Ir com a janela movida", L"Ao mover uma janela para outra área ou ambiente, muda também para lá."), T_FOLLOW);
         head(L"Sistema");
-        { RECT c = card(rowD, L"Terminal", L"Programa aberto pelo atalho do terminal."); Item it{ K_EDIT, right(c, D(280), D(32)) }; push(it); reserve(it.r.left - D(16)); }
+        { RECT c = card(rowD, L"Terminal", L"Programa aberto pelo atalho do terminal."); Item it{ K_EDIT, right(c, D(280), D(32)) }; push(it); reserve(it.r.left - D(16)); resetBtn(c, R_TERM); }
         toggle(card(rowD, L"Iniciar com o Windows", L"Arranca como administrador ao entrar na sessão. Pede confirmação."), T_AUTO);
         break;
     }
@@ -2353,7 +2381,8 @@ static void Build() {
         slider(card(row, L"Opacidade", nullptr), S_ALPHA, !gSS->c.borderOn);
         {
             RECT c = card(rowD, L"Animação", L"Como a borda passa de uma janela para outra.");
-            int w = D(86), h = D(30), g = D(4), cy = (c.top + c.bottom) / 2, xr = c.right - D(18);
+            int w = D(86), h = D(30), g = D(4), cy = (c.top + c.bottom) / 2, xr = c.right - D(52);
+            resetBtn(c, R_BSTYLE);
             for (int i = 2; i >= 0; i--) {
                 Item it{ K_SEG, { xr - w, cy - h / 2, xr, cy + h / 2 }, 1, i }; it.t = kBorderStyles[i]; it.off = !gSS->c.borderOn; push(it); xr -= w + g;
             }
@@ -2363,13 +2392,14 @@ static void Build() {
         head(L"Cores");
         {
             RECT c = card(rowD, L"Conjuntos", L"Gradientes prontos a usar.");
-            int s = D(28), g = D(10), cy = (c.top + c.bottom) / 2, xr = c.right - D(18);
+            int s = D(28), g = D(10), cy = (c.top + c.bottom) / 2, xr = c.right - D(52);
             for (int i = kNumPresets - 1; i >= 0; i--) { Item it{ K_PRESET, { xr - s, cy - s / 2, xr, cy + s / 2 }, i }; push(it); xr -= s + g; }
             reserve(xr - D(8));
         }
         {
             RECT c = card(rowD, L"Personalizadas", L"Clica numa cor para a escolher.");
-            int w = D(44), h = D(28), cy = (c.top + c.bottom) / 2, xr = c.right - D(18);
+            int w = D(44), h = D(28), cy = (c.top + c.bottom) / 2, xr = c.right - D(52);
+            resetBtn(c, R_COLORS);
             Item b{ K_SWATCH, { xr - w, cy - h / 2, xr, cy + h / 2 }, 2 }; push(b); xr -= w + D(34);
             Item a{ K_SWATCH, { xr - w, cy - h / 2, xr, cy + h / 2 }, 1 }; push(a); reserve(xr - w - D(96));
         }
@@ -2399,7 +2429,7 @@ static void Build() {
         button(card(rowD, L"Registo (log)", gLog.c_str()), B_LOG, L"Abrir");
         button(card(rowD, L"Pasta do Mosaico", gDir.c_str()), B_FOLDER, L"Abrir pasta");
         head(L"Predefinições");
-        button(card(rowD, L"Repor tudo", L"Volta às opções e atalhos de origem. Só fica gravado ao carregar em Guardar."), B_RESETALL, L"Repor");
+        button(card(rowD, L"Repor tudo", L"Volta às opções e atalhos de origem."), B_RESETALL, L"Repor");
         break;
     }
     }
@@ -2594,10 +2624,13 @@ static void Paint(HDC dc) {
             focusRing(it, DF(6));
             break;
         }
-        case K_BINDBTN: {
+        case K_RESET: case K_BINDBTN: { // botão com o ícone ao centro (repor / remover atalho)
             if (it.off) break;
-            if (hot) RR(x, y, w, h, DF(5), gP.navHot);
-            Txt(it.sub == 1 ? L"" : L"", it.r, gFIconBig, hot ? gP.text : gP.dim, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            // rato por cima: o fundo passa às cores de destaque (como o Guardar de antes); ao carregar escurece
+            if (hot) { Grad g = AccentGrad(x, y, w, h); RR(x, y, w, h, DF(5), 0, 1, 0, &g); if (press) RR(x, y, w, h, DF(5), 0x000000, .15f); }
+            else { RR(x, y, w, h, DF(5), gP.ctrl); RR(x, y, w, h, DF(5), gP.ctrlStroke, 1, DF(1)); }
+            bool remove = it.k == K_BINDBTN && it.sub != 1;
+            Txt(remove ? L"\ue711" : L"\ue777", it.r, gFIcon, hot ? OnAccent() : gP.text, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             focusRing(it, DF(5));
             break;
         }
@@ -2642,7 +2675,10 @@ static void Paint(HDC dc) {
 
 // ---- ações
 static void SetStatus(const std::wstring& t) { gStatus = t; }
-static void Refresh() { if (!gSettings) return; Build(); InvalidateRect(gSettings, nullptr, FALSE); }
+static const UINT_PTR TIMER_APPLY = 2;
+// Aplica as alterações sozinho, um instante depois da última (um slider a arrastar só aplica quando pára)
+static void ApplySoon() { if (gSettings && gSS && SettingsDirty()) SetTimer(gSettings, TIMER_APPLY, 200, nullptr); }
+static void Refresh() { if (!gSettings) return; Build(); InvalidateRect(gSettings, nullptr, FALSE); ApplySoon(); }
 static bool UiAnimating() {
     if (fabsf(gScroll - gScrollTo) > .5f) return true;
     for (auto& kv : gKnob) { Item* it = FindUid(kv.first); if (it && fabsf(kv.second - (*TogRef(it->id) ? 1.f : 0.f)) > .001f) return true; }
@@ -2698,6 +2734,7 @@ static void Activate(Item it) {
     }
     case K_PRESET: gSS->c.c1 = kPresets[it.id][0]; gSS->c.c2 = kPresets[it.id][1]; break;
     case K_SEG: if (!it.off) gSS->c.borderStyle = it.sub; break;
+    case K_RESET: if (!it.off) { ResetDo(it.id); SetStatus(L"Reposto o valor de origem."); } break;
     case K_SWATCH: PickColor(it.id); break;
     case K_BIND:
         if (gSS->capturing == it.id) { EndCapture(); SetStatus(L"Cancelado."); }
@@ -2711,11 +2748,10 @@ static void Activate(Item it) {
         break;
     case K_BUTTON:
         switch (it.id) {
-        case B_SAVE: if (!it.off) { EndCapture(); SaveSettings(); SetStatus(L"Guardado e aplicado."); } break;
         case B_CANCEL:
-            if (SettingsDirty()) { EndCapture(); LoadFromCurrent(); SetStatus(L"Alterações descartadas."); }
-            else { DestroyWindow(gSettings); return; }
-            break;
+            EndCapture(); KillTimer(gSettings, TIMER_APPLY);
+            if (SettingsDirty()) SaveSettings(); // o que ainda estava por aplicar fica aplicado
+            DestroyWindow(gSettings); return;
         case B_INI: ShellExecuteW(nullptr, L"open", L"notepad.exe", gIni.c_str(), nullptr, SW_SHOWNORMAL); break;
         case B_LOG: ShellExecuteW(nullptr, L"open", L"notepad.exe", gLog.c_str(), nullptr, SW_SHOWNORMAL); break;
         case B_FOLDER: ShellExecuteW(nullptr, L"open", gDir.c_str(), nullptr, nullptr, SW_SHOWNORMAL); break;
@@ -2723,7 +2759,7 @@ static void Activate(Item it) {
             Config d; d.floatClasses = cfg.floatClasses; d.floatExes = cfg.floatExes; d.ignoreExes = cfg.ignoreExes; gSS->c = d;
             for (int i = 0; i < kNumBinds; i++) { UINT m, v; ParseCombo(gBinds[i].def, m, v); gSS->binds[i] = { m, v }; }
             SetWindowTextW(gEdit, gSS->c.terminal.c_str());
-            SetStatus(L"Tudo reposto. Carrega em Guardar para aplicar.");
+            SetStatus(L"Tudo reposto.");
             break;
         }
         }
@@ -2734,7 +2770,7 @@ static void Activate(Item it) {
 static std::vector<int> FocusOrder() {
     std::vector<int> v;
     for (auto& it : gIt) if (it.k == K_NAV) v.push_back(Uid(it));
-    for (auto& it : gIt) if (it.scroll && Uid(it) && it.k != K_SCROLL && !(it.off && (it.k == K_BINDBTN || it.k == K_BUTTON))) {
+    for (auto& it : gIt) if (it.scroll && Uid(it) && it.k != K_SCROLL && !(it.off && (it.k == K_BINDBTN || it.k == K_BUTTON || it.k == K_RESET))) {
         if (it.k == K_EDIT) v.push_back(-1); else v.push_back(Uid(it));
     }
     for (auto& it : gIt) if (!it.scroll && it.k == K_BUTTON) v.push_back(Uid(it));
@@ -2789,7 +2825,11 @@ static LRESULT CALLBACK SettingsProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         if (LOWORD(wp) != WA_INACTIVE) OnForeground(h);
         break;
     case WM_PAINT: { PAINTSTRUCT ps; HDC dc = BeginPaint(h, &ps); Paint(dc); EndPaint(h, &ps); return 0; }
-    case WM_SIZE: if (gSettings) { ScrollTo(gScrollTo); gScroll = gScrollTo; Refresh(); } return 0;
+    case WM_SIZE:
+        if (gSettings) { ScrollTo(gScrollTo); gScroll = gScrollTo; Refresh(); }
+        if (h == gBTarget) BorderFollow(); // os eventos do Windows ignoram o próprio Mosaico: a borda segue à mão
+        return 0;
+    case WM_MOVE: if (h == gBTarget) BorderFollow(); break;
     case WM_GETMINMAXINFO: { auto* mm = (MINMAXINFO*)lp; UINT d = GetDpiForWindow(h); mm->ptMinTrackSize = { MulDiv(780, d, 96), MulDiv(520, d, 96) }; return 0; }
     case WM_DPICHANGED: {
         gSDpi = HIWORD(wp); MakeFonts(); SendMessageW(gEdit, WM_SETFONT, (WPARAM)gFBody, FALSE);
@@ -2808,6 +2848,11 @@ static LRESULT CALLBACK SettingsProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         }
         return 0;
     case WM_TIMER:
+        if (wp == TIMER_APPLY) {
+            KillTimer(h, TIMER_APPLY);
+            if (gSS && SettingsDirty() && (!gSS || gSS->capturing < 0)) { SaveSettings(); SetStatus(L"Alterações aplicadas."); Build(); InvalidateRect(h, nullptr, FALSE); }
+            return 0;
+        }
         if (wp == TIMER_UI) {
             if (fabsf(gScroll - gScrollTo) > .5f) gScroll += (gScrollTo - gScroll) * .35f; else gScroll = gScrollTo;
             for (auto& kv : gKnob) {
@@ -2870,7 +2915,6 @@ static LRESULT CALLBACK SettingsProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         case VK_ESCAPE: if (gEditFocus) { SetFocus(h); return 0; } PostMessageW(h, WM_CLOSE, 0, 0); return 0;
         case VK_SPACE: case VK_RETURN:
             if (f && f->k != K_SLIDER) { Item copy = *f; Activate(copy); }
-            else if (wp == VK_RETURN && !f) { Item* s = nullptr; for (auto& i : gIt) if (i.k == K_BUTTON && i.id == B_SAVE) s = &i; if (s) { Item copy = *s; Activate(copy); } }
             return 0;
         case VK_LEFT: case VK_RIGHT: case VK_UP: case VK_DOWN:
             if (f && f->k == K_SLIDER && !f->off) {
@@ -2895,7 +2939,7 @@ static LRESULT CALLBACK SettingsProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         if (i < 0) break;
         if (vk == VK_ESCAPE && !mods) { SetStatus(L"Cancelado."); Refresh(); break; }
         if (!mods) { SetStatus(L"O atalho tem de ter Win, Ctrl, Alt ou Shift."); Refresh(); break; }
-        std::wstring note = L"Atalho alterado. Carrega em Guardar para aplicar.";
+        std::wstring note = L"Atalho alterado.";
         for (int j = 0; j < kNumBinds; j++)
             if (j != i && gSS->binds[j].first == mods && gSS->binds[j].second == vk) {
                 gSS->binds[j] = { 0, 0 };
@@ -2911,7 +2955,7 @@ static LRESULT CALLBACK SettingsProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_CLOSE: DestroyWindow(h); return 0;
     case WM_DESTROY:
         RemoveWindow(h);
-        EndCapture(); KillTimer(h, TIMER_UI);
+        EndCapture(); KillTimer(h, TIMER_UI); KillTimer(h, TIMER_APPLY);
         gSettings = nullptr; gEdit = nullptr; delete gSS; gSS = nullptr; gIt.clear();
         FreeFonts();
         if (gEditBr) { DeleteObject(gEditBr); gEditBr = nullptr; }
