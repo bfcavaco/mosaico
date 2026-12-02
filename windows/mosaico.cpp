@@ -61,7 +61,7 @@
 #include <vector>
 
 #define APP_NAME L"Mosaico"
-#define VERSION L"0.8.6"
+#define VERSION L"0.8.7"
 
 // ---------------------------------------------------------------- constantes
 static const UINT WM_APP_ACTION = WM_APP + 1;
@@ -794,6 +794,11 @@ static void BorderFollow() { // a janela com foco mexeu-se (arrasto, redimension
 // o Windows não as deixa encolher e elas sairiam para o monitor ao lado. O Mosaico aprende o tamanho que
 // cada uma recusou (gMinSz) e passa a pô-la desse tamanho, empurrada para dentro do monitor.
 static std::map<HWND, SIZE> gMinSz;
+// Uma janela só "recusou" encolher se for vista duas vezes seguidas com o mesmo tamanho a mais (gFitSeen):
+// à primeira pode só ainda não ter respondido ao pedido (apps lentas, sobretudo logo a seguir a religar por RDP).
+static std::map<HWND, SIZE> gFitSeen;
+// Monitores a mudar (RDP a ligar/desligar): até esta hora não se aprende nada, as janelas ainda vêm do arranjo antigo
+static double gFitQuietUntil = 0;
 static RECT FitTarget(HWND h, RECT to, Mon* m) {
     auto it = gMinSz.find(h); if (it == gMinSz.end() || !m) return to;
     RECT r = to;
@@ -825,6 +830,7 @@ static void Layout(Ws* ws, bool animate) {
 // fica registada em gMinSz e o mosaico desse monitor é refeito (já a contar com isso)
 static void FitCheck() {
     if (gPaused || !gAnims.empty()) { SetTimer(gMsgWnd, TIMER_FIT, 200, nullptr); return; }
+    if (Now() < gFitQuietUntil) { SetTimer(gMsgWnd, TIMER_FIT, 500, nullptr); return; }
     std::set<Ws*> redo;
     for (auto& kv : gWins) {
         HWND h = kv.first; Ws* ws = kv.second.ws;
@@ -832,10 +838,22 @@ static void FitCheck() {
         Mon* m = MonByName(ws->mon); if (!m) continue;
         RECT v = Visual(h), wa = m->work;
         bool out = v.right > wa.right + 1 || v.left < wa.left - 1 || v.bottom > wa.bottom + 1 || v.top < wa.top - 1;
-        if (!out) continue;
-        SIZE need{ W(v), H(v) }; auto it = gMinSz.find(h);
+        if (!out) { gFitSeen.erase(h); continue; }
+        // nunca maior do que o espaço do monitor: uma janela que nem aí cabe não se estica para os monitores ao lado
+        int g = GapFor(m);
+        SIZE need{ std::min((LONG)W(v), (LONG)std::max(1, W(wa) - 2 * g)), std::min((LONG)H(v), (LONG)std::max(1, H(wa) - 2 * g)) }; auto it = gMinSz.find(h);
         if (it != gMinSz.end() && it->second.cx >= need.cx && it->second.cy >= need.cy) continue; // já contava com isto
-        gMinSz[h] = SIZE{ std::max(need.cx, it != gMinSz.end() ? it->second.cx : 0L), std::max(need.cy, it != gMinSz.end() ? it->second.cy : 0L) };
+        // só é recusa se ficou maior do que o pedido...
+        Node* leaf = FindLeaf(ws->root, h); if (!leaf) continue;
+        ComputeWs(ws); RECT want = FitTarget(h, leaf->rect, m);
+        if (W(v) <= W(want) + 1 && H(v) <= H(want) + 1) { gFitSeen.erase(h); continue; }
+        // ...e se, pedido outra vez, continua exatamente igual
+        auto seen = gFitSeen.find(h);
+        if (seen == gFitSeen.end() || seen->second.cx != W(v) || seen->second.cy != H(v)) {
+            gFitSeen[h] = SIZE{ W(v), H(v) }; redo.insert(ws); continue;
+        }
+        gFitSeen.erase(h);
+        gMinSz[h] =SIZE{ std::max(need.cx, it != gMinSz.end() ? it->second.cx : 0L), std::max(need.cy, it != gMinSz.end() ? it->second.cy : 0L) };
         Log(L"janela %p não encolhe abaixo de %dx%d: fica dentro do monitor", h, (int)gMinSz[h].cx, (int)gMinSz[h].cy);
         redo.insert(ws);
     }
@@ -892,7 +910,7 @@ static void AddWindow(HWND h, bool ownMonitor) {
 }
 static void UnhideWin(HWND h);
 static void RemoveWindow(HWND h) {
-    gMinSz.erase(h);
+    gMinSz.erase(h); gFitSeen.erase(h);
     auto it = gWins.find(h); if (it == gWins.end()) return;
     Ws* ws = it->second.ws; gWins.erase(it);
     gHiding.erase(h);
@@ -969,6 +987,8 @@ static void MoveWsWindows(Ws* from, Ws* to) {
 }
 static void RefreshMonitors() {
     gMons.clear(); EnumDisplayMonitors(nullptr, nullptr, MonEnum, 0);
+    // tamanhos mínimos aprendidos valiam para os monitores de antes; e enquanto estes assentam não se aprende nenhum
+    gMinSz.clear(); gFitSeen.clear(); gFitQuietUntil = Now() + 3.0;
     Mon* prim = MonPrimary();
     for (auto& kv : gWs) {
         Ws* ws = kv.second;
@@ -1393,7 +1413,7 @@ static void Relayout() { // reorganizar tudo do zero (todas as janelas voltam à
     UnhideAll(); gArea.clear();
     for (auto& kv : gWs) { std::vector<Node*> ls; Leaves(kv.second->root, ls); for (Node* n : ls) gWins.erase(n->hwnd); }
     for (auto& kv : gWs) delete kv.second; // (nós libertados com o processo; pequena fuga aceitável)
-    gWs.clear(); gWins.clear(); Reconcile(); LayoutAll(true);
+    gWs.clear(); gWins.clear(); gMinSz.clear(); gFitSeen.clear(); Reconcile(); LayoutAll(true);
 }
 
 // ---------------------------------------------------------------- teclado
@@ -3933,6 +3953,7 @@ static LRESULT CALLBACK MsgProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_DISPLAYCHANGE: case WM_DPICHANGED:
         // no RDP os monitores desaparecem e voltam num segundo: espera que assentem antes de mexer nas janelas
+        gFitQuietUntil = Now() + 4.5; // até assentarem (1,5 s) e as janelas se arrumarem, não aprender tamanhos mínimos
         SetTimer(h, TIMER_DISPLAY, 1500, nullptr); return 0;
     case WM_APP_UPDCHECKED: UpdatesChecked(wp != 0, lp != 0); return 0;
     case WM_APP_DISPLAY_SETTLED:
