@@ -61,7 +61,7 @@
 #include <vector>
 
 #define APP_NAME L"Mosaico"
-#define VERSION L"0.8.7"
+#define VERSION L"0.8.8"
 
 // ---------------------------------------------------------------- constantes
 static const UINT WM_APP_ACTION = WM_APP + 1;
@@ -883,6 +883,9 @@ static Mon* FocusMon() {
 // Mosaico não voltar); ao arrancar voltam para a área delas em vez de irem todas para a área ativa.
 struct SessWin { std::wstring mon; int area; int order; };
 static std::map<HWND, SessWin> gSess;
+// gHome: ver ParkWindows (monitores que desaparecem)
+struct Home { std::wstring mon; RECT monRect; GUID desk; int area; int order; Ws* parked; bool floating; RECT rel; };
+static std::map<HWND, Home> gHome;
 static void AddWindow(HWND h, bool ownMonitor) {
     if (gWins.count(h)) return;
     Win w; w.desk = DeskOf(h); w.floating = ShouldFloat(h);
@@ -910,7 +913,7 @@ static void AddWindow(HWND h, bool ownMonitor) {
 }
 static void UnhideWin(HWND h);
 static void RemoveWindow(HWND h) {
-    gMinSz.erase(h); gFitSeen.erase(h);
+    gMinSz.erase(h); gFitSeen.erase(h); gHome.erase(h);
     auto it = gWins.find(h); if (it == gWins.end()) return;
     Ws* ws = it->second.ws; gWins.erase(it);
     gHiding.erase(h);
@@ -985,19 +988,83 @@ static void MoveWsWindows(Ws* from, Ws* to) {
     std::vector<Node*> ls; Leaves(from->root, ls);
     for (Node* n : ls) { HWND h = n->hwnd; RemoveLeaf(from, h); InsertLeaf(to, h, to->last); gWins[h].ws = to; }
 }
+// Casa de cada janela que saiu de um monitor que desapareceu (RDP desligado, monitor desligado): em que
+// monitor, ambiente, área e lugar estava. Enquanto o monitor não volta, a janela fica à vista no principal;
+// quando volta (mesmo sítio no ambiente de trabalho, ou o mesmo nome), regressa ao lugar dela. Se entretanto
+// foi mudada à mão para outro sítio, a casa é esquecida.
+static void ApplyAreas();
+static Mon* HomeMon(const Home& hm) {
+    for (auto& m : gMons) if (m.name == hm.mon && Eq(m.full, hm.monRect)) return &m;
+    for (auto& m : gMons) if (Eq(m.full, hm.monRect)) return &m; // no RDP o nome pode mudar, o sítio não
+    for (auto& m : gMons) if (m.name == hm.mon) return &m;
+    return nullptr;
+}
+static void ParkWindows(const std::vector<Mon>& before, Mon* prim) {
+    auto oldRect = [&](const std::wstring& n, RECT& r) { for (auto& m : before) if (m.name == n) { r = m.full; return true; } return false; };
+    int n = 0;
+    for (auto& kv : gWs) {
+        Ws* ws = kv.second;
+        if (MonByName(ws->mon) || !ws->root) continue;
+        RECT mr{}; bool known = oldRect(ws->mon, mr);
+        std::vector<Node*> ls; Leaves(ws->root, ls);
+        for (Node* nd : ls) if (gHidden.count(nd->hwnd) || gHiding.count(nd->hwnd)) UnhideWin(nd->hwnd); // monitor desligado: tudo à vista
+        Ws* to = GetWs(prim->name, ws->desk);
+        for (size_t i = 0; i < ls.size(); i++) {
+            HWND h = ls[i]->hwnd;
+            auto old = gHome.find(h);
+            if (old != gHome.end() && old->second.parked == ws) old->second.parked = to; // já estava estacionada: guarda a casa original
+            else if (known) { gHome[h] = Home{ ws->mon, mr, ws->desk, ws->area, (int)i, to, false, RECT{} }; n++; }
+        }
+        MoveWsWindows(ws, to);
+    }
+    for (auto& kv : gWins) {
+        Win& w = kv.second; HWND h = kv.first;
+        if (!w.floating || w.fmon.empty() || MonByName(w.fmon) || gHome.count(h)) continue;
+        RECT mr{}; if (!oldRect(w.fmon, mr)) continue;
+        RECT v = Visual(h); OffsetRect(&v, -mr.left, -mr.top);
+        gHome[h] = Home{ w.fmon, mr, w.desk, w.area, -1, nullptr, true, v }; n++;
+    }
+    if (n) Log(L"monitores: %d janelas guardam o monitor de onde saíram", n);
+}
+static bool RestoreHomes() {
+    std::map<Ws*, std::vector<std::pair<int, HWND>>> back;
+    std::vector<HWND> done; int n = 0;
+    for (auto& kv : gHome) {
+        HWND h = kv.first; Home& hm = kv.second;
+        auto wi = gWins.find(h);
+        if (!IsWindow(h) || wi == gWins.end()) { done.push_back(h); continue; }
+        if (hm.floating != wi->second.floating || (!hm.floating && wi->second.ws != hm.parked)) { done.push_back(h); continue; } // mudada à mão
+        Mon* m = HomeMon(hm); if (!m) continue;
+        if (m->name != hm.mon && !gArea.count(m->name)) { auto a = gArea.find(hm.mon); if (a != gArea.end()) gArea[m->name] = a->second; }
+        if (hm.floating) {
+            Win& w = wi->second; w.fmon = m->name; w.area = hm.area;
+            RECT r = hm.rel; OffsetRect(&r, m->full.left, m->full.top);
+            if (!gHidden.count(h) && !IsZoomed(h)) MoveTo(h, r, false);
+        } else back[GetWsA(m->name, hm.desk, hm.area)].push_back({ hm.order, h });
+        done.push_back(h); n++;
+    }
+    for (auto& kv : back) {
+        Ws* to = kv.first; auto& v = kv.second;
+        std::sort(v.begin(), v.end());
+        HWND prev = to->last;
+        for (auto& p : v) {
+            HWND h = p.second; Win& w = gWins[h];
+            if (w.ws) RemoveLeaf(w.ws, h);
+            InsertLeaf(to, h, prev); prev = h; w.ws = to;
+        }
+    }
+    for (HWND h : done) gHome.erase(h);
+    if (n) Log(L"monitores: %d janelas voltaram ao monitor de onde tinham saído", n);
+    return n > 0;
+}
 static void RefreshMonitors() {
+    std::vector<Mon> before = gMons;
     gMons.clear(); EnumDisplayMonitors(nullptr, nullptr, MonEnum, 0);
     // tamanhos mínimos aprendidos valiam para os monitores de antes; e enquanto estes assentam não se aprende nenhum
     gMinSz.clear(); gFitSeen.clear(); gFitQuietUntil = Now() + 3.0;
     Mon* prim = MonPrimary();
-    for (auto& kv : gWs) {
-        Ws* ws = kv.second;
-        if (!MonByName(ws->mon) && ws->root && prim) {
-            std::vector<Node*> ls; Leaves(ws->root, ls);
-            for (Node* n : ls) if (gHidden.count(n->hwnd) || gHiding.count(n->hwnd)) UnhideWin(n->hwnd); // monitor desligado: tudo à vista
-            MoveWsWindows(ws, GetWs(prim->name, ws->desk));
-        }
-    }
+    if (prim) ParkWindows(before, prim);
+    if (!gHome.empty() && RestoreHomes()) ApplyAreas(); // as que voltaram para uma área que não está ativa escondem-se
     Log(L"monitores: %d", (int)gMons.size());
 }
 
