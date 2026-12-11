@@ -61,7 +61,7 @@
 #include <vector>
 
 #define APP_NAME L"Mosaico"
-#define VERSION L"0.8.8"
+#define VERSION L"0.8.9"
 
 // ---------------------------------------------------------------- constantes
 static const UINT WM_APP_ACTION = WM_APP + 1;
@@ -4054,12 +4054,34 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmd, int) {
     if (args.find(L"--instalar") != std::wstring::npos) return SetAutostart(true);
     if (args.find(L"--desinstalar") != std::wstring::npos) return SetAutostart(false);
 
+    bool tookOver = false;
     HANDLE mtx = CreateMutexW(nullptr, TRUE, L"Local\\MosaicoWM");
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
         HWND o = FindWindowW(L"MosaicoMsg", nullptr);
-        // abrir o Mosaico outra vez abre as Configurações do que já está a correr
-        if (o) { AllowSetForegroundWindow(ASFW_ANY); PostMessageW(o, WM_APP_SETTINGS, 0, 0); }
-        return 0;
+        // O que já corre não é administrador e este é (ex.: o Windows reabriu o Mosaico ao iniciar sessão antes
+        // da tarefa agendada): sem administrador não consegue mexer nas janelas de programas elevados, que ficam
+        // a flutuar. O que já corre sai e fica este.
+        bool oldElevated = true; // na dúvida, não substituir
+        if (o && IsElevated()) {
+            DWORD pid = 0; GetWindowThreadProcessId(o, &pid);
+            HANDLE p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid), t = nullptr;
+            if (p && OpenProcessToken(p, TOKEN_QUERY, &t)) {
+                TOKEN_ELEVATION e{}; DWORD n = 0;
+                if (GetTokenInformation(t, TokenElevation, &e, sizeof e, &n)) oldElevated = e.TokenIsElevated != 0;
+                CloseHandle(t);
+            }
+            if (p) CloseHandle(p);
+        }
+        if (o && !oldElevated) {
+            PostMessageW(o, WM_APP_QUIT, 0, 0);
+            DWORD w = WaitForSingleObject(mtx, 10000); // fica nosso quando o outro termina
+            if (w != WAIT_OBJECT_0 && w != WAIT_ABANDONED) return 0;
+            tookOver = true;
+        } else {
+            // abrir o Mosaico outra vez abre as Configurações do que já está a correr
+            if (o) { AllowSetForegroundWindow(ASFW_ANY); PostMessageW(o, WM_APP_SETTINGS, 0, 0); }
+            return 0;
+        }
     }
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     QueryPerformanceFrequency(&gFreq);
@@ -4067,6 +4089,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmd, int) {
     LoadConfig();
     gElevated = IsElevated();
     Log(L"Mosaico %s a iniciar (administrador: %d)", VERSION, (int)gElevated);
+    if (tookOver) Log(L"substituiu um Mosaico que corria sem administrador");
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     CoCreateInstance(CLSID_VirtualDesktopManager, nullptr, CLSCTX_ALL, IID_IVirtualDesktopManager, (void**)&gVdm);
 
