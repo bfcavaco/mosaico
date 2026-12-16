@@ -61,7 +61,7 @@
 #include <vector>
 
 #define APP_NAME L"Mosaico"
-#define VERSION L"0.8.9"
+#define VERSION L"0.9.0"
 
 // ---------------------------------------------------------------- constantes
 static const UINT WM_APP_ACTION = WM_APP + 1;
@@ -3727,7 +3727,35 @@ static int RunHidden(std::wstring cmd) {
 }
 static int SetAutostart(bool on) {
     wchar_t exe[MAX_PATH]; GetModuleFileNameW(nullptr, exe, MAX_PATH);
-    std::wstring args = on ? std::wstring(L"/Create /F /TN Mosaico /SC ONLOGON /RL HIGHEST /DELAY 0000:05 /TR \"\\\"") + exe + L"\\\"\""
+    // A tarefa é criada a partir de um XML porque o "schtasks /Create /SC ONLOGON" não deixa mudar dois valores por
+    // omissão que matavam o Mosaico: parar ao fim de 72 horas e parar (ou nem arrancar) com o portátil a bateria.
+    // Morto o de administrador, o que se abria a seguir à mão já não o era, e as janelas de programas elevados
+    // (PowerShell como administrador) deixavam de ir para o mosaico.
+    std::wstring xmlPath = gDir + L"\\tarefa.xml";
+    if (on) {
+        wchar_t dom[256] = {}, usr[256] = {};
+        GetEnvironmentVariableW(L"USERDOMAIN", dom, 256); GetEnvironmentVariableW(L"USERNAME", usr, 256);
+        auto esc = [](std::wstring s) { std::wstring o; for (wchar_t c : s) { if (c == L'&') o += L"&amp;"; else if (c == L'<') o += L"&lt;"; else if (c == L'>') o += L"&gt;"; else o += c; } return o; };
+        std::wstring who = esc(std::wstring(dom) + L"\\" + usr);
+        std::wstring xml =
+            L"<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n"
+            L"<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n"
+            L"  <Triggers><LogonTrigger><Enabled>true</Enabled><UserId>" + who + L"</UserId><Delay>PT5S</Delay></LogonTrigger></Triggers>\r\n"
+            L"  <Principals><Principal id=\"Author\"><UserId>" + who + L"</UserId><LogonType>InteractiveToken</LogonType><RunLevel>HighestAvailable</RunLevel></Principal></Principals>\r\n"
+            L"  <Settings>\r\n"
+            L"    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\r\n"
+            L"    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\r\n"
+            L"    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\r\n"
+            L"    <Enabled>true</Enabled>\r\n"
+            L"    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\r\n"
+            L"  </Settings>\r\n"
+            L"  <Actions Context=\"Author\"><Exec><Command>" + esc(exe) + L"</Command></Exec></Actions>\r\n"
+            L"</Task>\r\n";
+        FILE* f = _wfsopen(xmlPath.c_str(), L"wb", _SH_DENYWR);
+        if (!f) { Log(L"arranque automático: não consegui escrever %s", xmlPath.c_str()); return -1; }
+        fwrite("\xFF\xFE", 1, 2, f); fwrite(xml.data(), sizeof(wchar_t), xml.size(), f); fclose(f);
+    }
+    std::wstring args = on ? L"/Create /F /TN Mosaico /XML \"" + xmlPath + L"\""
                            : std::wstring(L"/Delete /F /TN Mosaico");
     if (gElevated) return RunHidden(L"schtasks " + args);
     // criar uma tarefa "com privilégios mais elevados" exige administrador: pede o UAC
@@ -4090,6 +4118,14 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, LPWSTR cmd, int) {
     gElevated = IsElevated();
     Log(L"Mosaico %s a iniciar (administrador: %d)", VERSION, (int)gElevated);
     if (tookOver) Log(L"substituiu um Mosaico que corria sem administrador");
+    // Tarefas criadas por versões antigas têm o limite de 72 horas e a paragem a bateria: refaz a tarefa (à parte,
+    // o schtasks demora). Só como administrador, que é quando não precisa de pedir o UAC.
+    if (gElevated) {
+        HANDLE th = CreateThread(nullptr, 0, [](LPVOID) -> DWORD {
+            if (AutostartInstalled()) Log(L"arranque automático: tarefa refeita sem limite de tempo (código %d)", SetAutostart(true));
+            return 0; }, nullptr, 0, nullptr);
+        if (th) CloseHandle(th);
+    }
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     CoCreateInstance(CLSID_VirtualDesktopManager, nullptr, CLSCTX_ALL, IID_IVirtualDesktopManager, (void**)&gVdm);
 
